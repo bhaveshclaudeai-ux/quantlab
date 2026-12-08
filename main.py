@@ -490,48 +490,94 @@ def _ov(df, q):
 
 # ---------------- backtest ----------------
 def backtest_pro(df, s):
-    """Engine for 'armed setup' strategies (arm -> trigger candle -> NEXT candle must break it), hedge mode (long and short open
-    together), no-weekend and max-stop-losses-per-day rules. Exits happen exactly at the SL / TP price (SL first)."""
+    """Engine for armed-setup / retest strategies, hedge mode and the extra trade-management options
+    (slippage, break-even, trailing stop, partial take-profit, time stop, cool-down, session and daily-loss guards,
+    risk-% sizing). Stops and targets fill exactly at their price (stop first); `_start` lets a segment be tested
+    with indicator warm-up before it."""
     cache = {}
     sig = {g: group(df, s.get(g) or {}, cache) for g in GROUPS}
     o, h, l, c, t = (df[k].to_numpy() for k in ("open", "high", "low", "close", "t"))
     dkv, n = _dk(df).to_numpy(), len(df)
+    hour_a, dow_a = (t % 86400) // 3600, ((t // 86400) + 3) % 7
     mode = s.get("direction", "long")
     use = {1: mode in ("long", "both"), -1: mode in ("short", "both")}
     sl, tp = float(s.get("sl_pct") or 0) / 100, float(s.get("tp_pct") or 0) / 100
     fee, cap0 = float(s.get("fee_pct") or 0) / 100, float(s.get("capital") or 10000)
-    size = float(s.get("size_pct") or 100) / 100 * float(s.get("leverage") or 1)
+    lev = float(s.get("leverage") or 1)
+    size = float(s.get("size_pct") or 100) / 100 * lev
     rr, sl_candle, entry_break = float(s.get("rr") or 1), s.get("sl_mode") == "candle", s.get("entry_mode") == "break"
     stop_tp, max_td, max_sl = bool(s.get("stop_after_tp")), int(s.get("max_trades_day") or 0), int(s.get("max_sl_day") or 0)
     hedge, no_wk = bool(s.get("hedge")), bool(s.get("no_weekend"))
+    slip = float(s.get("slip_pct") or 0) / 100
+    be_r, be_off = float(s.get("be_r") or 0), float(s.get("be_off") or 0)
+    trail_r, trail_atr, trail_act = float(s.get("trail_r") or 0), float(s.get("trail_atr") or 0), float(s.get("trail_act_r") or 0)
+    atr = ind(df, "atr", 14, None) if trail_atr else None
+    max_bars, cool = int(s.get("max_bars") or 0), int(s.get("cooldown") or 0)
+    ptp_r, ptp_frac, ptp_be = float(s.get("ptp_r") or 0), float(s.get("ptp_pct") or 50) / 100, bool(s.get("ptp_be", True))
+    risk_pct = float(s.get("risk_pct") or 0) / 100
+    hf, ht = s.get("hours_from"), s.get("hours_to")
+    sess = None if hf is None or ht is None or int(hf) == int(ht) else (int(hf), int(ht))
+    days_ok = {int(x) for x in str(s.get("days_allowed") or "") if x.isdigit()} or None
+    mdl, dpt, mcl = float(s.get("max_daily_loss_pct") or 0), float(s.get("daily_profit_pct") or 0), int(s.get("max_consec_losses_day") or 0)
+    start = max(1, int(s.get("_start") or 1))
     lvl = {1: val(df, s["entry_level_long"], cache) if s.get("entry_level_long") else None, -1: val(df, s["entry_level_short"], cache) if s.get("entry_level_short") else None}
     slv = {1: val(df, s["sl_level_long"], cache) if s.get("sl_level_long") else None, -1: val(df, s["sl_level_short"], cache) if s.get("sl_level_short") else None}
     arm, esig, xsig = {1: sig["arm_long"], -1: sig["arm_short"]}, {1: sig["entry_long"], -1: sig["entry_short"]}, {1: sig["exit_long"], -1: sig["exit_short"]}
     eq, equity, trades = cap0, np.full(n, cap0), []
     P, state, trig = {1: None, -1: None}, {1: 0, -1: 0}, {1: None, -1: None}
-    cnt = dict(sl=0, tp=False)
-    tcount = {}
+    cnt, tcount, last_exit, day_eq, intra = dict(sl=0, tp=False, consec=0), {}, -10 ** 9, cap0, -1
 
-    def close(sd, i, px, why):
-        nonlocal eq
+    def close(sd, i, px, why, slipx=True):
+        nonlocal eq, last_exit, intra
         p = P[sd]
-        gross = sd * p["qty"] * (px - p["ent"])
-        eq += gross - fee * p["qty"] * px
-        pnl = gross - fee * p["qty"] * (p["ent"] + px)
-        trades.append(dict(side="long" if sd > 0 else "short", t0=int(t[p["ei"]]), t1=int(t[i]), entry=float(p["ent"]), exit=float(px),
-                           pnl=float(pnl), pct=float(pnl / (p["qty"] * p["ent"]) * 100), ret=float(pnl / p["eq0"]), why=why))
-        P[sd] = None
+        fpx = px * (1 - sd * slip) if (slip and slipx) else px
+        gross = sd * p["qty"] * (fpx - p["ent"])
+        fx = fee * p["qty"] * fpx
+        eq += gross - fx
+        pnl = p["rp"] + gross - fx - p["fees"]
+        trades.append(dict(side="long" if sd > 0 else "short", t0=int(t[p["ei"]]), t1=int(t[i]), entry=float(p["ent"]), exit=float(fpx),
+                           pnl=float(pnl), pct=float(pnl / (p["qty0"] * p["ent"]) * 100), ret=float(pnl / p["eq0"]), why=why))
+        P[sd], last_exit = None, i
+        if why in ("sl", "tp", "be", "trail"):
+            intra = i                       # a stop/target was hit inside this candle
         if why == "sl": cnt["sl"] += 1
         elif why == "tp": cnt["tp"] = True
+        cnt["consec"] = cnt["consec"] + 1 if pnl <= 0 else 0
 
     def check(sd, i):
         p = P[sd]
+        why = "trail" if p["tr"] else "be" if p["be"] else "sl"
         if sd > 0:
-            if p["sl"] is not None and l[i] <= p["sl"]: close(sd, i, p["sl"], "sl")
-            elif p["tp"] is not None and h[i] >= p["tp"]: close(sd, i, p["tp"], "tp")
+            if p["sl"] is not None and l[i] <= p["sl"]: close(sd, i, p["sl"], why)
+            elif p["tp"] is not None and h[i] >= p["tp"]: close(sd, i, p["tp"], "tp", False)
         else:
-            if p["sl"] is not None and h[i] >= p["sl"]: close(sd, i, p["sl"], "sl")
-            elif p["tp"] is not None and l[i] <= p["tp"]: close(sd, i, p["tp"], "tp")
+            if p["sl"] is not None and h[i] >= p["sl"]: close(sd, i, p["sl"], why)
+            elif p["tp"] is not None and l[i] <= p["tp"]: close(sd, i, p["tp"], "tp", False)
+
+    def manage(sd, i):                       # runs at the END of candle i; new stop applies from the next candle
+        nonlocal eq
+        p = P[sd]
+        R = p["risk"]
+        p["ext"] = max(p["ext"], h[i]) if sd > 0 else min(p["ext"], l[i])
+        if not R or p["sl"] is None:
+            return
+        best = sd * (p["ext"] - p["ent"])
+        if ptp_r and not p["ptp"] and best >= ptp_r * R:
+            q, lvl_px = p["qty0"] * ptp_frac, p["ent"] + sd * ptp_r * R
+            g, fx = sd * q * (lvl_px - p["ent"]), fee * q * lvl_px
+            eq += g - fx
+            p["rp"] += g; p["fees"] += fx; p["qty"] -= q; p["ptp"] = True
+            if ptp_be:
+                p["sl"], p["be"] = (max(p["sl"], p["ent"]) if sd > 0 else min(p["sl"], p["ent"])), True
+        if be_r and not p["be"] and best >= be_r * R:
+            lock = p["ent"] + sd * be_off * R
+            p["sl"], p["be"] = (max(p["sl"], lock) if sd > 0 else min(p["sl"], lock)), True
+        if (trail_r or trail_atr) and best >= trail_act * R:
+            dist = trail_r * R if trail_r else trail_atr * atr[i]
+            if dist == dist:
+                ns = max(p["sl"], p["ext"] - dist) if sd > 0 else min(p["sl"], p["ext"] + dist)
+                if ns != p["sl"]:
+                    p["sl"], p["tr"] = ns, True
 
     def can(sd):
         return P[sd] is None and (hedge or (P[1] is None and P[-1] is None))
@@ -545,18 +591,21 @@ def backtest_pro(df, s):
             sl_px, tp_px = slp, px + sd * rr * risk
         else:
             sl_px, tp_px = (px * (1 - sd * sl) if sl else None), (px * (1 + sd * tp) if tp else None)
-        qty = eq * size / px
-        P[sd] = dict(ent=px, qty=qty, sl=sl_px, tp=tp_px, ei=i, eq0=eq)
-        eq -= fee * qty * px
+            risk = abs(px - sl_px) if sl_px is not None else None
+        fill = px * (1 + sd * slip)
+        qty = min(eq * risk_pct / risk, eq * lev / fill) if (risk_pct and risk) else eq * size / fill
+        P[sd] = dict(ent=fill, qty=qty, qty0=qty, sl=sl_px, tp=tp_px, ei=i, eq0=eq, risk=risk, rp=0.0, fees=fee * qty * fill,
+                     be=False, tr=False, ptp=False, ext=fill)
+        eq -= fee * qty * fill
         tcount[day] = tcount.get(day, 0) + 1
 
-    for i in range(1, n):
+    for i in range(start, n):
         if eq <= 0:
             equity[i:] = 0
             break
         day = int(dkv[i])
-        if day != dkv[i - 1]:                                   # new trading day
-            cnt["sl"], cnt["tp"] = 0, False
+        if i == start or day != dkv[i - 1]:                     # new trading day
+            cnt["sl"], cnt["tp"], cnt["consec"], day_eq = 0, False, 0, eq
             for sd in (1, -1):
                 if arm[sd] is not None:
                     state[sd] = 0
@@ -566,8 +615,12 @@ def backtest_pro(df, s):
         for sd in (1, -1):                                      # SL / TP of trades opened on earlier candles
             if P[sd] and P[sd]["ei"] < i:
                 check(sd, i)
-        allowed = not (no_wk and (day + 3) % 7 >= 5) and not (stop_tp and cnt["tp"]) and not (max_sl and cnt["sl"] >= max_sl) \
-            and not (max_td and tcount.get(day, 0) >= max_td)
+        dpnl = (eq - day_eq) / day_eq * 100
+        allowed = (not (no_wk and (day + 3) % 7 >= 5) and not (stop_tp and cnt["tp"]) and not (max_sl and cnt["sl"] >= max_sl)
+                   and not (max_td and tcount.get(day, 0) >= max_td) and not (cool and i - last_exit <= cool)
+                   and (sess is None or ((sess[0] <= hour_a[i] < sess[1]) if sess[0] < sess[1] else (hour_a[i] >= sess[0] or hour_a[i] < sess[1])))
+                   and (days_ok is None or dow_a[i] in days_ok) and not (mdl and dpnl <= -mdl) and not (dpt and dpnl >= dpt)
+                   and not (mcl and cnt["consec"] >= mcl) and not (not hedge and intra == i))   # one position at a time: no re-entry on the candle that just stopped out
         for sd in (1, -1):
             if not use[sd]:
                 continue
@@ -613,6 +666,11 @@ def backtest_pro(df, s):
         for sd in (1, -1):                                      # the entry candle itself can hit SL / TP (SL first)
             if P[sd] and P[sd]["ei"] == i:
                 check(sd, i)
+        for sd in (1, -1):                                      # trade management + time stop at the candle close
+            if P[sd] and P[sd]["ei"] < i:
+                manage(sd, i)
+            if P[sd] and max_bars and i - P[sd]["ei"] + 1 >= max_bars:
+                close(sd, i, c[i], "time")
         equity[i] = eq + sum(sd * P[sd]["qty"] * (c[i] - P[sd]["ent"]) for sd in (1, -1) if P[sd])
     for sd in (1, -1):
         if P[sd]:
@@ -620,11 +678,11 @@ def backtest_pro(df, s):
     equity[-1] = eq
     return equity, trades, cap0
 
-
-PRO_KEYS = ("hedge", "no_weekend", "max_sl_day", "entry_level_long", "entry_level_short")
+PRO_KEYS = ("hedge", "no_weekend", "max_sl_day", "entry_level_long", "entry_level_short", "slip_pct", "be_r", "trail_r", "trail_atr", "max_bars",
+            "cooldown", "ptp_r", "risk_pct", "hours_from", "hours_to", "days_allowed", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day")
 
 def backtest(df, s):
-    if (s.get("arm_long") or {}).get("rules") or (s.get("arm_short") or {}).get("rules") or any(s.get(k) for k in PRO_KEYS):
+    if (s.get("arm_long") or {}).get("rules") or (s.get("arm_short") or {}).get("rules") or any(s.get(k) is not None and s.get(k) is not False and s.get(k) != "" for k in PRO_KEYS):
         return backtest_pro(df, s)
     cache = {}
     sig = {g: group(df, s.get(g) or {}, cache) for g in GROUPS}
@@ -656,7 +714,7 @@ def backtest(df, s):
         if why == "tp" and stop_tp:
             blocked = int(dkv[i])
 
-    for i in range(1, n):
+    for i in range(max(1, int(s.get("_start") or 1)), n):
         if eq <= 0:
             equity[i:] = 0
             break
@@ -749,8 +807,12 @@ def metrics(df, equity, trades, tf, cap0):
     aw = float(np.mean(wp)) if wp else 0.0
     al = float(np.mean(lp)) if lp else 0.0
     rr = aw / al if al > 0 else 0.0
+    rets = np.array([x["ret"] for x in trades]) if trades else np.array([0.0])
+    sqn = float(rets.mean() / rets.std() * math.sqrt(len(rets))) if len(rets) > 1 and rets.std() > 0 else 0.0
+    corr = float(np.corrcoef(np.arange(len(equity)), equity)[0, 1]) if len(equity) > 2 and equity.std() > 0 else 0.0
     cl = df["close"].to_numpy()
-    return dict(ret=round(float((equity[-1] / cap0 - 1) * 100), 2), bh=round(float((cl[-1] / cl[0] - 1) * 100), 2),
+    return dict(sqn=round(sqn, 2), stab=round(corr * abs(corr), 3), exp=round(float(rets.mean() * 100), 3) if trades else 0.0,
+                ret=round(float((equity[-1] / cap0 - 1) * 100), 2), bh=round(float((cl[-1] / cl[0] - 1) * 100), 2),
                 dd=round(dd, 2), win=round(len(w) / len(trades) * 100, 1) if trades else 0.0,
                 pf=round(min(pf, 999.0), 2), sharpe=round(sharpe, 2), trades=len(trades),
                 avg=round(float(np.mean([x["pct"] for x in trades])), 3) if trades else 0.0,
@@ -770,6 +832,11 @@ class OptReq(Req):
     params: list[dict]
     metric: str = "return_dd"
     min_trades: int = 10
+    oos_pct: float = 0.0
+    max_dd: float = 0.0
+    min_pf: float = 0.0
+    mode: str = "grid"
+    samples: int = 0
 
 def _dates(q):
     if not (q.start or q.end):
@@ -816,6 +883,70 @@ def api_backtest(q: Req):
         equity=[dict(time=a, value=v) for a, v in zip(t, np.round(equity, 2).tolist())],
         trades=trades, metrics=metrics(df, equity, trades, q.interval, cap0), overlays=_ov(df, q), streaks=streak_runs(trades))
 
+def run_segment(df, s, a, b, tf, warm=500):
+    """Backtest only candles a..b-1, using up to `warm` earlier candles so indicators are already 'warmed up'."""
+    w0 = max(0, a - warm)
+    sub = df.iloc[w0:b].reset_index(drop=True)
+    r0 = a - w0                                   # first candle of the segment inside `sub`
+    s2 = dict(s)
+    s2["_start"] = max(1, r0)
+    eq, tr, cap0 = backtest(sub, s2)
+    seg = sub.iloc[r0:].reset_index(drop=True)
+    return dict(m=metrics(seg, eq[r0:], tr, tf, cap0), tr=tr, eq=eq[r0:] / cap0, t=seg["t"].to_numpy())
+
+def _cum(trades, t0, offset=0.0):
+    pts, c = [dict(time=int(t0), value=round(offset, 2))], offset
+    for x in sorted(trades, key=lambda x: x["t1"]):
+        c += x["pnl"]
+        if pts[-1]["time"] == int(x["t1"]):
+            pts[-1]["value"] = round(c, 2)
+        else:
+            pts.append(dict(time=int(x["t1"]), value=round(c, 2)))
+    return pts
+
+def oos_verdict(mi, mo):
+    if mo["trades"] < 10:
+        return "few", f"Only {mo['trades']} trades out-of-sample - too few to judge. Use more data or a smaller OOS % ."
+    if mo["ret"] <= 0:
+        return "fail", "Loses money out-of-sample - the in-sample result did not hold up (likely over-fitted)."
+    ratio = mo["pf"] / mi["pf"] if mi["pf"] > 0 else 0
+    if ratio >= 0.8:
+        return "robust", "Holds up: out-of-sample profit factor is close to in-sample."
+    if ratio >= 0.5:
+        return "weaker", "Profitable out-of-sample but clearly weaker than in-sample - treat with caution."
+    return "overfit", "Out-of-sample is much weaker than in-sample - likely over-fitted."
+
+class OosReq(Req):
+    oos_pct: float = 30.0
+    split_date: str = ""
+
+@app.post("/api/oos")
+def api_oos(q: OosReq):
+    df = prep(q)
+    n, tt = len(df), df["t"].to_numpy()
+    if q.split_date:
+        try:
+            k = int(np.searchsorted(tt, int(pd.Timestamp(q.split_date, tz="UTC").timestamp())))
+        except Exception:
+            raise HTTPException(400, "Bad split date")
+    else:
+        k = int(n * (1 - max(5.0, min(q.oos_pct, 80.0)) / 100))
+    if k < 200 or n - k < 100:
+        raise HTTPException(400, f"Not enough candles in one part (in-sample {k}, out-of-sample {n - k}). Use more candles or change the split.")
+    try:
+        ri, ro = run_segment(df, q.strategy, 0, k, q.interval), run_segment(df, q.strategy, k, n, q.interval)
+    except Exception as e:
+        raise HTTPException(400, f"Strategy error: {e!r}")
+    mi, mo = ri["m"], ro["m"]
+    kind, text = oos_verdict(mi, mo)
+    pc = lambda m, cnt: m["ret"] / cnt
+    eff = round(pc(mo, n - k) / pc(mi, k) * 100, 1) if mi["ret"] > 0 else None     # return per candle: OOS vs IS
+    last_is = sum(x["pnl"] for x in ri["tr"])
+    return dict(split_t=int(tt[k]), n_is=k, n_oos=n - k, is_from=int(tt[0]), is_to=int(tt[k - 1]), oos_from=int(tt[k]), oos_to=int(tt[-1]),
+                **{"is": mi, "oos": mo}, verdict=dict(kind=kind, text=text, efficiency=eff,
+                pf_ratio=round(mo["pf"] / mi["pf"], 2) if mi["pf"] > 0 else None),
+                curve_is=_cum(ri["tr"], tt[0]), curve_oos=_cum(ro["tr"], tt[k], last_is))
+
 def set_path(d, path, v):
     a = path.split(".")
     for k in a[:-1]:
@@ -823,44 +954,77 @@ def set_path(d, path, v):
     if isinstance(d, list): d[int(a[-1])] = v
     else: d[a[-1]] = v
 
-@app.post("/api/optimize")
-def api_optimize(q: OptReq):
-    df = prep(q)
-    if not q.params:
-        raise HTTPException(400, "Add at least one parameter")
+INTKEYS = {"max_bars", "cooldown", "hours_from", "hours_to", "max_trades_day", "max_sl_day", "max_consec_losses_day"}
+
+def _fmt(p, v):
+    return int(round(v)) if p["path"].endswith(".p") or p["path"] in INTKEYS else round(float(v), 4)
+
+def _score(m, metric):
+    return {"return": m["ret"], "sharpe": m["sharpe"], "pf": m["pf"], "win": m["win"], "exp": m["exp"], "sqn": m["sqn"],
+            "stab": m["stab"]}.get(metric, m["ret"] / max(abs(m["dd"]), 1))
+
+def _apply(base, params, vals):
+    s = copy.deepcopy(base)
+    for p, v in zip(params, vals):
+        set_path(s, p["path"], v)
+    return s
+
+def _ranges(params):
     try:
-        ranges = [np.arange(p["start"], p["end"] + p["step"] / 2, p["step"]) for p in q.params]
+        return [np.arange(p["start"], p["end"] + p["step"] / 2, p["step"]) for p in params]
     except Exception:
         raise HTTPException(400, "Bad parameter range")
-    total = math.prod(len(r) for r in ranges)
-    lim = max(20, min(1500, 6_000_000 // len(df)))      # fewer combos when there is a lot of data
-    if total > lim:
-        raise HTTPException(400, f"{total} combinations - the limit for {len(df)} candles is {lim}. Reduce the range, increase the step, or use fewer candles.")
+
+def _idxs(ranges, mode, samples, lim, strict):
     L = [len(r) for r in ranges]
-    fmt = lambda p, v: int(round(v)) if p["path"].endswith(".p") else round(float(v), 4)
-    two = len(q.params) == 2
-    Z = np.full((L[0], L[1]), np.nan) if two else None
+    total = math.prod(L)
+    if mode == "random":                                     # random search: a sample of all combinations
+        size = int(min(total, lim, samples if samples > 0 else lim))
+        picks = np.random.default_rng(1).choice(total, size=size, replace=False)
+        return total, [tuple(int(x) for x in np.unravel_index(int(p), L)) for p in picks]
+    if strict and total > lim:
+        raise HTTPException(400, f"{total} combinations - the limit for this much data is {lim}. Reduce the range, increase the step, use Random search, or use fewer candles.")
+    return total, list(itertools.product(*[range(k) for k in L]))
+
+def _run_combos(df, q, params, ranges, idxs):
     out = []
-    for idx in itertools.product(*[range(k) for k in L]):
-        s, vals = copy.deepcopy(q.strategy), []
-        for p, r, i in zip(q.params, ranges, idx):
-            v = fmt(p, r[i])
-            set_path(s, p["path"], v)
-            vals.append(v)
+    for idx in idxs:
+        vals = [_fmt(p, r[i]) for p, r, i in zip(params, ranges, idx)]
         try:
-            eq, tr, cap0 = backtest(df, s)
+            eq, tr, cap0 = backtest(df, _apply(q.strategy, params, vals))
         except Exception as e:
             raise HTTPException(400, f"Strategy error: {e!r}")
         m = metrics(df, eq, tr, q.interval, cap0)
-        if m["trades"] < q.min_trades:
+        if m["trades"] < q.min_trades or (q.max_dd and m["dd"] < -q.max_dd) or (q.min_pf and m["pf"] < q.min_pf):
             continue
-        score = {"return": m["ret"], "sharpe": m["sharpe"], "pf": m["pf"]}.get(q.metric, m["ret"] / max(abs(m["dd"]), 1))
-        if two:
-            Z[idx] = score
-        out.append(dict(params=vals, m=m, score=score))
+        out.append(dict(idx=idx, params=vals, m=m, score=_score(m, q.metric)))
     out.sort(key=lambda x: -x["score"])
-    res = dict(total=total, kept=len(out), results=out[:30])
+    return out
+
+@app.post("/api/optimize")
+def api_optimize(q: OptReq):
+    full = prep(q)
+    if not q.params:
+        raise HTTPException(400, "Add at least one parameter")
+    k = int(len(full) * (1 - max(5.0, min(q.oos_pct, 60.0)) / 100)) if q.oos_pct > 0 else None
+    df = full.iloc[:k].reset_index(drop=True) if k else full
+    ranges = _ranges(q.params)
+    lim = max(20, min(1500, 6_000_000 // len(df)))      # fewer combos when there is a lot of data
+    total, idxs = _idxs(ranges, q.mode, q.samples, lim, True)
+    L = [len(r) for r in ranges]
+    two = len(q.params) == 2 and q.mode != "random"
+    out = _run_combos(df, q, q.params, ranges, idxs)
+    res = dict(total=total, tested=len(idxs), kept=len(out), results=[{k_: v for k_, v in r.items() if k_ != "idx"} for r in out[:30]])
+    if k:                                                # validate the best results on the untouched out-of-sample part
+        res["split"] = dict(is_candles=k, oos_candles=len(full) - k, split_t=int(full["t"].iloc[k]))
+        for r in res["results"]:
+            mo = run_segment(full, _apply(q.strategy, q.params, r["params"]), k, len(full), q.interval)["m"]
+            r["oos"] = mo
+            r["holds"] = bool(mo["trades"] >= 5 and mo["ret"] > 0 and (r["m"]["pf"] <= 0 or mo["pf"] >= 0.7 * r["m"]["pf"]))
     if two and out:  # plateau analysis: average score of each 3x3 neighbourhood
+        Z = np.full((L[0], L[1]), np.nan)
+        for r in out:
+            Z[r["idx"]] = r["score"]
         SM = np.full(Z.shape, np.nan)
         for i in range(L[0]):
             for j in range(L[1]):
@@ -872,10 +1036,65 @@ def api_optimize(q: OptReq):
         cl = lambda M: [[None if np.isnan(x) else round(float(x), 3) for x in row] for row in M]
         b = np.unravel_index(np.nanargmax(Z), Z.shape)
         pl = None if np.all(np.isnan(SM)) else np.unravel_index(np.nanargmax(SM), SM.shape)
-        res["grid"] = dict(xs=[fmt(q.params[0], v) for v in ranges[0]], ys=[fmt(q.params[1], v) for v in ranges[1]],
+        res["grid"] = dict(xs=[_fmt(q.params[0], v) for v in ranges[0]], ys=[_fmt(q.params[1], v) for v in ranges[1]],
                            z=cl(Z), s=cl(SM), best=[int(b[0]), int(b[1])],
                            plat=None if pl is None else [int(pl[0]), int(pl[1])])
     return res
+
+class WfReq(OptReq):
+    windows: int = 5
+    is_ratio: float = 3.0
+    anchored: bool = False
+
+@app.post("/api/walkforward")
+def api_walkforward(q: WfReq):
+    """Walk-forward analysis: optimise on an in-sample window, trade the next (unseen) window, slide forward, repeat."""
+    df = prep(q)
+    n = len(df)
+    if not q.params:
+        raise HTTPException(400, "Add at least one parameter")
+    K, ratio = max(2, min(q.windows, 12)), max(1.0, q.is_ratio)
+    m_ = int(n / (ratio + K))
+    is_len = int(ratio * m_)
+    if m_ < 100 or is_len < 200:
+        raise HTTPException(400, f"Not enough candles for {K} windows (each out-of-sample part would only have {m_} candles). Use more candles or fewer windows.")
+    ranges = _ranges(q.params)
+    lim = max(10, min(300, 3_000_000 // is_len))
+    total = math.prod(len(r) for r in ranges)
+    mode = "grid" if total <= lim else "random"
+    _, idxs = _idxs(ranges, mode, 0, lim, False)
+    wins, curve_t, curve_v, scale, rets = [], [], [], 1.0, []
+    for w in range(K):
+        b = w * m_ + is_len
+        a = 0 if q.anchored else w * m_
+        dfi = df.iloc[a:b].reset_index(drop=True)
+        res = _run_combos(dfi, q, q.params, ranges, idxs)
+        row = dict(w=w + 1, is_from=int(df["t"].iloc[a]), is_to=int(df["t"].iloc[b - 1]), oos_from=int(df["t"].iloc[b]), oos_to=int(df["t"].iloc[b + m_ - 1]))
+        if not res:
+            wins.append(dict(row, params=None, **{"is": None, "oos": None}))
+            continue
+        best = res[0]
+        ro = run_segment(df, _apply(q.strategy, q.params, best["params"]), b, b + m_, q.interval)
+        curve_t += ro["t"].tolist()
+        curve_v += (scale * ro["eq"]).tolist()
+        scale = curve_v[-1]
+        rets += [x["ret"] for x in ro["tr"]]
+        wins.append(dict(row, params=best["params"], **{"is": best["m"], "oos": ro["m"]}))
+    ok = [w for w in wins if w["oos"]]
+    if not ok:
+        raise HTTPException(400, "No parameter combination passed the filters in any window (try a lower 'min trades').")
+    ev = np.array(curve_v) if curve_v else np.array([1.0])
+    pos, neg = sum(r for r in rets if r > 0), -sum(r for r in rets if r <= 0)
+    is_pc = np.mean([w["is"]["ret"] / is_len for w in ok])
+    oos_pc = np.mean([w["oos"]["ret"] / m_ for w in ok])
+    step = max(1, len(curve_t) // 1500)
+    summary = dict(windows=K, tested=len(ok), profitable=sum(1 for w in ok if w["oos"]["ret"] > 0),
+                   oos_return=round((scale - 1) * 100, 2), oos_dd=round(float((ev / np.maximum.accumulate(ev) - 1).min() * 100), 2),
+                   oos_trades=len(rets), oos_win=round(sum(1 for r in rets if r > 0) / len(rets) * 100, 1) if rets else 0.0,
+                   oos_pf=round(min(pos / neg, 999.0), 2) if neg > 0 else (999.0 if pos > 0 else 0.0),
+                   efficiency=round(float(oos_pc / is_pc * 100), 1) if is_pc > 0 else None,
+                   is_candles=is_len, oos_candles=m_, combos=len(idxs), sampled=mode == "random", anchored=q.anchored)
+    return dict(windows=wins, summary=summary, curve=[dict(time=int(tt), value=round((v - 1) * 100, 3)) for tt, v in zip(curve_t[::step], curve_v[::step])])
 
 class MCReq(Req):
     sims: int = 1000
@@ -1007,6 +1226,13 @@ def clean_strategy(st, cur):
         if k in st: out[k] = bool(st[k])
     for k in ("entry_level_long", "sl_level_long", "entry_level_short", "sl_level_short"):
         if st.get(k): out[k] = _co(st[k])
+    for k, hi in (("slip_pct", 5), ("be_r", 50), ("be_off", 50), ("trail_r", 50), ("trail_atr", 50), ("trail_act_r", 50), ("max_bars", 100000), ("cooldown", 10000),
+                  ("ptp_r", 50), ("ptp_pct", 100), ("risk_pct", 100), ("max_daily_loss_pct", 100), ("daily_profit_pct", 1000), ("max_consec_losses_day", 100),
+                  ("hours_from", 24), ("hours_to", 24)):
+        if k in st:
+            out[k] = max(0.0, min(float(st[k]), hi))
+    if "days_allowed" in st:
+        out["days_allowed"] = "".join(sorted({c for c in str(st["days_allowed"]) if c in "0123456"}))
     if "max_sl_day" in st: out["max_sl_day"] = max(0, min(int(st["max_sl_day"]), 1000))
     if "max_trades_day" in st: out["max_trades_day"] = max(0, min(int(st["max_trades_day"]), 100))
     for k, hi in (("sl_pct", 100), ("tp_pct", 1000), ("fee_pct", 5), ("size_pct", 100), ("leverage", 100), ("capital", 1e9)):
@@ -1067,7 +1293,8 @@ def basic_parse(msg, cur):
     if re.search(r"\b(new strategy|reset|start over|from scratch|clear all)\b", t):
         for g in GROUPS:
             st[g] = {"logic": "AND", "rules": []}
-        for k in ("sl_mode", "entry_mode", "rr", "stop_after_tp", "max_trades_day", "hedge", "no_weekend", "max_sl_day", "entry_level_long", "entry_level_short", "sl_level_long", "sl_level_short"):
+        for k in ("sl_mode", "entry_mode", "rr", "stop_after_tp", "max_trades_day", "hedge", "no_weekend", "max_sl_day", "entry_level_long", "entry_level_short", "sl_level_long", "sl_level_short",
+                  "slip_pct", "be_r", "trail_r", "trail_atr", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day"):
             st.pop(k, None)
         changed = True
     ctx = {"or": (30, 0.0), "vp": 1}
@@ -1173,6 +1400,26 @@ def basic_parse(msg, cur):
         if re.search(pat, t):
             st[key] = val; notes.append(note); changed = True
             t = re.sub(pat, " ", t)
+    extra = ((r"slippage\D{0,10}?(\d+(?:\.\d+)?)", "slip_pct", float, "Slippage"),
+             (r"(?:break[- ]?even|\bbe\b)\D{0,25}?(\d+(?:\.\d+)?)\s*r\b", "be_r", float, "Break-even after (R)"),
+             (r"trail\w*(?:\s+stop)?\D{0,15}?(\d+(?:\.\d+)?)\s*atr", "trail_atr", float, "Trailing stop (ATR x)"),
+             (r"trail\w*(?:\s+stop)?\D{0,15}?(\d+(?:\.\d+)?)\s*r\b", "trail_r", float, "Trailing stop (R)"),
+             (r"(?:exit|close)\s+after\s+(\d+)\s+(?:bars|candles)|time\s*stop\D{0,6}(\d+)\s*(?:bars|candles)", "max_bars", int, "Time stop (bars)"),
+             (r"cool[- ]?down\D{0,10}?(\d+)", "cooldown", int, "Cool-down (bars)"),
+             (r"risk\s+(\d+(?:\.\d+)?)\s*(?:per|of)\s*(?:trade|equity|account)", "risk_pct", float, "Risk per trade (% of equity)"),
+             (r"max(?:imum)?\s+daily\s+loss\D{0,6}(\d+(?:\.\d+)?)", "max_daily_loss_pct", float, "Max daily loss %"),
+             (r"daily\s+profit(?:\s+target)?\D{0,6}(\d+(?:\.\d+)?)", "daily_profit_pct", float, "Daily profit target %"),
+             (r"(?:stop|pause)\D{0,25}?after\s+(\d+)\s+(?:consecutive\s+)?(?:losses|losing)", "max_consec_losses_day", int, "Pause after consecutive losses (per day)"))
+    for pat, key, typ, nm in extra:
+        mx = re.search(pat, t)
+        if mx:
+            v = next(g for g in mx.groups() if g)
+            st[key] = typ(v); notes.append(f"{nm}: {st[key]:g}"); changed = True
+            t = t.replace(mx.group(0), " ")
+    mp = re.search(r"partial\D{0,10}?(\d+(?:\.\d+)?)\s*(?:at|@)\s*(\d+(?:\.\d+)?)\s*r\b", t)
+    if mp:
+        st["ptp_pct"], st["ptp_r"] = float(mp.group(1)), float(mp.group(2)); notes.append(f"Partial take-profit: {mp.group(1)}% at {mp.group(2)}R (stop moves to entry)"); changed = True
+        t = t.replace(mp.group(0), " ")
     ms_ = re.search(r"max(?:imum)?\s+(\d+)\s+(?:stop[- ]?loss(?:es)?|sls?)\s+(?:hits\s+)?(?:per|a|each)\s+day", t)
     if ms_:
         st["max_sl_day"] = int(ms_.group(1)); notes.append(f"Max stop-losses per day: {ms_.group(1)} (then no new entries)"); changed = True
@@ -1228,7 +1475,7 @@ def _ai_sys():
             '{"reply": short friendly explanation in the user\'s language (Hinglish is fine), "symbol": Binance pair like BTCUSDT or null, '
             '"interval": one of 1m,3m,5m,15m,30m,1h,2h,4h,1d or null, "strategy": the FULL updated strategy}. '
             'Strategy keys: direction (long|short|both); entry_long, exit_long, entry_short, exit_short, each {"logic":"AND"|"OR","rules":[{"l":operand,"op":op,"r":operand}]}; '
-            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional sl_mode (pct or candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, no_weekend, max_sl_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
+            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional sl_mode (pct or candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, no_weekend, max_sl_day, slip_pct (slippage %), be_r (move stop to break-even after this many R), trail_r / trail_atr (trailing stop in R or in ATR multiples), max_bars (time stop), cooldown (bars to wait after a trade), ptp_r + ptp_pct (partial take-profit at R, % of position), risk_pct (risk % of equity per trade), hours_from + hours_to (UTC entry window), days_allowed (string of weekday digits, 0=Monday), max_daily_loss_pct, daily_profit_pct, max_consec_losses_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
             'op is one of ">", "<", "x_up" (crosses above), "x_dn" (crosses below). Available kinds - ' + cat + ". "
             'Candle patterns (bull_candle, bear_candle, bull_engulf, bear_engulf, hammer, shooting_star, doji, inside_bar) are 1/0 series: use {"l":{"k":"hammer"},"op":">","r":{"k":"num","v":0.5}}. '
             "hour is the UTC hour 0-23 (hours 8 to 19 means hour > 7.5 AND hour < 19.5); dow 0=Monday. pd_* are previous UTC day values, prev_* the previous candle; "
