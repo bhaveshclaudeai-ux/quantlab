@@ -507,7 +507,7 @@ def backtest_pro(df, s):
     size = float(s.get("size_pct") or 100) / 100 * lev
     rr, sl_candle, entry_break = float(s.get("rr") or 1), s.get("sl_mode") == "candle", s.get("entry_mode") == "break"
     stop_tp, max_td, max_sl = bool(s.get("stop_after_tp")), int(s.get("max_trades_day") or 0), int(s.get("max_sl_day") or 0)
-    hedge, no_wk = bool(s.get("hedge")), bool(s.get("no_weekend"))
+    hedge, no_wk, cancel_opp = bool(s.get("hedge")), bool(s.get("no_weekend")), bool(s.get("arm_cancel"))
     slip = float(s.get("slip_pct") or 0) / 100
     be_r, be_off = float(s.get("be_r") or 0), float(s.get("be_off") or 0)
     trail_r, trail_atr, trail_act = float(s.get("trail_r") or 0), float(s.get("trail_atr") or 0), float(s.get("trail_act_r") or 0)
@@ -620,7 +620,8 @@ def backtest_pro(df, s):
                    and not (max_td and tcount.get(day, 0) >= max_td) and not (cool and i - last_exit <= cool)
                    and (sess is None or ((sess[0] <= hour_a[i] < sess[1]) if sess[0] < sess[1] else (hour_a[i] >= sess[0] or hour_a[i] < sess[1])))
                    and (days_ok is None or dow_a[i] in days_ok) and not (mdl and dpnl <= -mdl) and not (dpt and dpnl >= dpt)
-                   and not (mcl and cnt["consec"] >= mcl) and not (not hedge and intra == i))   # one position at a time: no re-entry on the candle that just stopped out
+                   and not (mcl and cnt["consec"] >= mcl))
+        blk = (not hedge) and intra == i       # one position at a time: no NEW ENTRY on the candle that just hit a stop/target (setups still keep tracking)
         for sd in (1, -1):
             if not use[sd]:
                 continue
@@ -631,7 +632,7 @@ def backtest_pro(df, s):
                             state[sd] = 1
                     else:
                         L = lvl[sd][i - 1]                       # level as known at the previous candle (no look-ahead)
-                        if L == L and ((l[i] <= L) if sd > 0 else (h[i] >= L)) and can(sd):
+                        if L == L and ((l[i] <= L) if sd > 0 else (h[i] >= L)) and can(sd) and not blk:
                             S_ = slv[sd][i - 1] if slv[sd] is not None else float("nan")
                             if S_ == S_:
                                 enter(sd, min(o[i], L) if sd > 0 else max(o[i], L), S_, i, day, True)
@@ -649,20 +650,24 @@ def backtest_pro(df, s):
                     else:                                       # candle after the trigger: must break it
                         th, tl, tb = trig[sd]
                         if (h[i] > th) if sd > 0 else (l[i] < tl):
-                            if can(sd):
+                            if can(sd) and not blk:
                                 enter(sd, max(th, o[i]) if sd > 0 else min(tl, o[i]), tl if sd > 0 else th, i, day)
                             state[sd] = 0
                 if state[sd] == 2 and i > trig[sd][2]:          # setup is valid for ONE candle only
                     state[sd] = 0
                     if allowed and arm[sd][i]:
                         state[sd] = 1
-            elif allowed and esig[sd] is not None and esig[sd][i - 1] and can(sd):
+            elif allowed and not blk and esig[sd] is not None and esig[sd][i - 1] and can(sd):
                 if not entry_break:
                     enter(sd, o[i], l[i - 1] if sd > 0 else h[i - 1], i, day)
                 elif sd > 0 and h[i] > h[i - 1]:
                     enter(sd, max(o[i], h[i - 1]), l[i - 1], i, day)
                 elif sd < 0 and l[i] < l[i - 1]:
                     enter(sd, min(o[i], l[i - 1]), h[i - 1], i, day)
+        if cancel_opp:                                          # the other side's setup becomes valid -> this side's setup is cancelled
+            for sd in (1, -1):
+                if arm[-sd] is not None and arm[-sd][i] and state[sd] != 0:
+                    state[sd] = 0
         for sd in (1, -1):                                      # the entry candle itself can hit SL / TP (SL first)
             if P[sd] and P[sd]["ei"] == i:
                 check(sd, i)
@@ -678,7 +683,7 @@ def backtest_pro(df, s):
     equity[-1] = eq
     return equity, trades, cap0
 
-PRO_KEYS = ("hedge", "no_weekend", "max_sl_day", "entry_level_long", "entry_level_short", "slip_pct", "be_r", "trail_r", "trail_atr", "max_bars",
+PRO_KEYS = ("hedge", "arm_cancel", "no_weekend", "max_sl_day", "entry_level_long", "entry_level_short", "slip_pct", "be_r", "trail_r", "trail_atr", "max_bars",
             "cooldown", "ptp_r", "risk_pct", "hours_from", "hours_to", "days_allowed", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day")
 
 def backtest(df, s):
@@ -1222,7 +1227,7 @@ def clean_strategy(st, cur):
     if st.get("entry_mode") in ("next_open", "break"): out["entry_mode"] = st["entry_mode"]
     if "rr" in st: out["rr"] = max(0.1, min(float(st["rr"]), 20.0))
     if "stop_after_tp" in st: out["stop_after_tp"] = bool(st["stop_after_tp"])
-    for k in ("hedge", "no_weekend"):
+    for k in ("hedge", "no_weekend", "arm_cancel"):
         if k in st: out[k] = bool(st[k])
     for k in ("entry_level_long", "sl_level_long", "entry_level_short", "sl_level_short"):
         if st.get(k): out[k] = _co(st[k])
@@ -1293,7 +1298,7 @@ def basic_parse(msg, cur):
     if re.search(r"\b(new strategy|reset|start over|from scratch|clear all)\b", t):
         for g in GROUPS:
             st[g] = {"logic": "AND", "rules": []}
-        for k in ("sl_mode", "entry_mode", "rr", "stop_after_tp", "max_trades_day", "hedge", "no_weekend", "max_sl_day", "entry_level_long", "entry_level_short", "sl_level_long", "sl_level_short",
+        for k in ("sl_mode", "entry_mode", "rr", "stop_after_tp", "max_trades_day", "hedge", "no_weekend", "arm_cancel", "max_sl_day", "entry_level_long", "entry_level_short", "sl_level_long", "sl_level_short",
                   "slip_pct", "be_r", "trail_r", "trail_atr", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day"):
             st.pop(k, None)
         changed = True
@@ -1394,6 +1399,7 @@ def basic_parse(msg, cur):
     spec = (("sl_mode", "candle", r"(?:sl|stop ?loss)\s+(?:at|below|above|on)\s+(?:the\s+)?(?:signal|setup|entry|trigger)\s+candle", "Stop-loss: signal candle low (long) / high (short)"),
             ("entry_mode", "break", r"(?:enter|entry)?\s*(?:on\s+)?break(?:out)?\s+of\s+(?:the\s+)?(?:signal|setup)\s+candle", "Entry: when the next candle breaks the signal candle high (long) / low (short)"),
             ("hedge", True, r"\bhedge(?:\s+mode)?\b|allow\s+long\s+and\s+short\s+(?:together|at\s+the\s+same\s+time)", "Hedge: long and short can be open together"),
+            ("arm_cancel", True, r"cancel\w*\s+(?:the\s+)?setups?\s+(?:when|on|if)\s+opposite(?:\s+side)?", "A pending setup is cancelled when the opposite side becomes valid"),
             ("no_weekend", True, r"no\s+(?:new\s+)?(?:entries|trades|trading)\s+on\s+weekends?|no\s+weekend(?:\s+(?:trades|trading|entries))?|skip\s+weekends?", "No new entries on Saturday / Sunday"),
             ("stop_after_tp", True, r"stop\w*\s+(?:trading\s+)?(?:for\s+the\s+day\s+)?after\s+(?:the\s+)?(?:first\s+|1\s+|one\s+)?(?:tp|target)", "Stop trading for the day after a take-profit"))
     for key, val, pat, note in spec:
@@ -1475,7 +1481,7 @@ def _ai_sys():
             '{"reply": short friendly explanation in the user\'s language (Hinglish is fine), "symbol": Binance pair like BTCUSDT or null, '
             '"interval": one of 1m,3m,5m,15m,30m,1h,2h,4h,1d or null, "strategy": the FULL updated strategy}. '
             'Strategy keys: direction (long|short|both); entry_long, exit_long, entry_short, exit_short, each {"logic":"AND"|"OR","rules":[{"l":operand,"op":op,"r":operand}]}; '
-            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional sl_mode (pct or candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, no_weekend, max_sl_day, slip_pct (slippage %), be_r (move stop to break-even after this many R), trail_r / trail_atr (trailing stop in R or in ATR multiples), max_bars (time stop), cooldown (bars to wait after a trade), ptp_r + ptp_pct (partial take-profit at R, % of position), risk_pct (risk % of equity per trade), hours_from + hours_to (UTC entry window), days_allowed (string of weekday digits, 0=Monday), max_daily_loss_pct, daily_profit_pct, max_consec_losses_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
+            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional sl_mode (pct or candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, arm_cancel (true: when the arm rules of one side become true, the pending setup of the other side is cancelled), no_weekend, max_sl_day, slip_pct (slippage %), be_r (move stop to break-even after this many R), trail_r / trail_atr (trailing stop in R or in ATR multiples), max_bars (time stop), cooldown (bars to wait after a trade), ptp_r + ptp_pct (partial take-profit at R, % of position), risk_pct (risk % of equity per trade), hours_from + hours_to (UTC entry window), days_allowed (string of weekday digits, 0=Monday), max_daily_loss_pct, daily_profit_pct, max_consec_losses_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
             'op is one of ">", "<", "x_up" (crosses above), "x_dn" (crosses below). Available kinds - ' + cat + ". "
             'Candle patterns (bull_candle, bear_candle, bull_engulf, bear_engulf, hammer, shooting_star, doji, inside_bar) are 1/0 series: use {"l":{"k":"hammer"},"op":">","r":{"k":"num","v":0.5}}. '
             "hour is the UTC hour 0-23 (hours 8 to 19 means hour > 7.5 AND hour < 19.5); dow 0=Monday. pd_* are previous UTC day values, prev_* the previous candle; "
