@@ -61,7 +61,7 @@ details>summary{padding:4px 0}.risk button.on,.risk .on{background:var(--a);bord
 <div class=row><input id=mcn type=number value=1000 title="Simulations"><select id=mcm><option value=bootstrap>Resample trades</option><option value=shuffle>Shuffle order</option></select><button onclick="mc()">Run Monte Carlo</button></div>
 <div class=row style="margin-top:14px"><button class=pri onclick="run()">Run backtest</button><button onclick="opt()">Optimize</button><button onclick="oosRun()">IS / OOS test</button><button onclick="wfRun()">Walk-forward</button></div><div id=msg></div></aside>
 <main><div class=cards id=cards></div><div class=row id=ctb></div><div class=row id=leg></div><div id=gxi class=sub style="margin:2px 0 6px"></div><div class=ch id=pc></div><div id=osc></div><div class=row id=etb></div><div class=ch id=ec style="height:260px"></div>
-<div id=stk></div><div id=ka></div><div id=perf></div><div id=mcres></div><div id=oosres></div><div id=wfres></div><div id=ores></div><h2>Trades</h2><div class=box id=T></div></main>
+<div id=stk></div><div id=ka></div><div id=gc></div><div id=perf></div><div id=mcres></div><div id=oosres></div><div id=wfres></div><div id=ores></div><h2>Trades</h2><div class=box id=T></div></main>
 <script>
 const $=id=>document.getElementById(id);
 const KINDS={close:0,open:0,high:0,low:0,volume:0,ema:1,sma:1,supertrend:1,vwap:0,vwap_h:0,vwap_l:0,adx:1,plus_di:1,minus_di:1,hh:1,ll:1,rsi:1,macd:0,macd_sig:0,stoch:1,cci:1,roc:1,atr:1,bb_up:1,bb_lo:1,body_pct:0,range_pct:0,vol_sma:1,vwap_up1:0,vwap_lo1:0,vwap_up2:0,vwap_lo2:0,vwap_up3:0,vwap_lo3:0,or_high:3,or_low:3,vp_poc:1,vp_vah:1,vp_val:1,day_open:0,day_high:0,day_low:0,pw_high:0,pw_low:0,prev_high:0,prev_low:0,prev_close:0,pd_high:0,pd_low:0,pd_close:0,bull_candle:0,bear_candle:0,bull_engulf:0,bear_engulf:0,hammer:0,shooting_star:0,doji:0,inside_bar:0,hour:0,dow:0,num:2};
@@ -145,7 +145,7 @@ const mk=(el,x={})=>LightweightCharts.createChart(el,{autoSize:true,layout:{back
 let pc,ec,cs,eqs;
 function show(d){histAdd(d.metrics);const m=d.metrics,f=(v,s='')=>`<span class="${v>=0?'pos':'neg'}">${v}${s}</span>`;
  $('cards').innerHTML=[['Net return',f(m.ret,'%')],['Buy & hold',f(m.bh,'%')],['Max drawdown',f(m.dd,'%')],['Win rate',m.win+'%'],['Profit factor',m.pf],['Sharpe',m.sharpe],['Trades',m.trades,`${m.nw} wins / ${m.trades-m.nw} losses`],['Avg R:R',m.rr,`avg win ${m.aw}% · avg loss ${m.al}%`],['Max win streak',m.mws??'–',`${m.mws??0} wins in a row · P&L +${m.mws_pnl??0}`],['Max loss streak',m.mls??'–',`${m.mls??0} losses in a row · P&L ${m.mls_pnl??0}`],['Avg trade',f(m.avg,'%')],['Net P&L',f(+(m.final-(+S.capital||10000)).toFixed(2),'')],['Final equity',m.final]].map(([a,b,c])=>`<div class=card><small>${a}</small><b>${b}</b>${c?`<small>${c}</small>`:''}</div>`).join('');
- cs.setData(d.candles);LASTD=d;drawEq();drawStk(d.streaks);drawKA(d);drawPerf();LASTC=d.candles;drawOv(d.overlays||[]);ctbRender();
+ cs.setData(d.candles);LASTD=d;drawEq();drawStk(d.streaks);drawKA(d);drawGC(d);drawPerf();LASTC=d.candles;drawOv(d.overlays||[]);ctbRender();
  const mk2=[];d.trades.forEach(t=>{const L=t.side==='long';mk2.push({time:t.t0,position:L?'belowBar':'aboveBar',color:'#3b82f6',shape:L?'arrowUp':'arrowDown'},{time:t.t1,position:L?'aboveBar':'belowBar',color:t.pnl>0?'#22c55e':'#ef4444',shape:'circle'})});
  cs.setMarkers(mk2.sort((a,b)=>a.time-b.time));const fit=()=>{pc.timeScale().fitContent();ec.timeScale().fitContent()};fit();setTimeout(fit,80);
  $('T').innerHTML=`<table><tr><th>#</th><th>Side</th><th>Entry time</th><th>Entry</th><th>Exit</th><th>PnL</th><th>%</th><th>Exit by</th></tr>`+d.trades.map((t,i)=>[i+1,t,t]).reverse().map(([i,t])=>`<tr><td>${i}</td><td>${t.side}</td><td>${new Date(t.t0*1000).toLocaleString()}</td><td>${t.entry.toFixed(4)}</td><td>${t.exit.toFixed(4)}</td><td class="${t.pnl>=0?'pos':'neg'}">${t.pnl.toFixed(2)}</td><td>${t.pct.toFixed(2)}</td><td>${t.why}</td></tr>`).join('')+`</table>`}
@@ -255,6 +255,21 @@ function drawKA(d){const el=$('ka'),T=[...(d.trades||[])].sort((a,b)=>a.t0-b.t0)
  const C=d.candles||[],r=C.slice(1).map((c,i)=>c.close/C[i].close-1);
  const cell=(a,l)=>{if(a.length<=l+10)return '<td>–</td>';const v=ac(a,l),sig=Math.abs(v)>1.96/Math.sqrt(a.length);return `<td class="${sig?(v>0?'pos':'neg'):''}">${v.toFixed(3)}${sig?' *':''}</td>`};
  el.innerHTML=`<h2>Kelly criterion</h2><p class=sub>${note}</p><h2>Autocorrelation</h2><div class=box><table><tr><th>Lag</th><th>Price returns (${r.length})</th><th>Trade results (${n})</th></tr>${[1,2,3,4,5].map(l=>`<tr><td>${l}</td>${cell(r,l)}${cell(x,l)}</tr>`).join('')}</table></div><p class=sub>* = 95% level par zero se alag. Positive: same direction dohrane ka jhukaav. Negative: palatne ka jhukaav.</p>`}
+const rets=C=>C.slice(1).map((c,i)=>[c.time,Math.log(c.close/C[i].close)]);
+function garch(r){const n=r.length,m=r.reduce((a,b)=>a+b,0)/n,e=r.map(v=>v-m),V=e.reduce((a,b)=>a+b*b,0)/n;let best={ll:-Infinity};
+ const fit=(a,b)=>{if(a<0||b<0||a+b>=.999)return;const w=(1-a-b)*V;let h=V,ll=0;for(const v of e){ll-=Math.log(h)+v*v/h;h=w+a*v*v+b*h}if(ll>best.ll)best={ll,a,b,next:h}};
+ for(let a=.01;a<=.3;a+=.01)for(let b=.5;b<=.99;b+=.01)fit(a,b);
+ const {a,b}=best;for(let i=-9;i<=9;i++)for(let j=-9;j<=9;j++)fit(a+i*.001,b+j*.001);
+ return {...best,V}}
+function drawGC(d){const el=$('gc'),r=rets(d.candles||[]).map(x=>x[1]);if(r.length<200){el.innerHTML='<p class=sub>GARCH ke liye kam se kam 200 candles chahiye.</p>';return}
+ const g=garch(r.slice(-5000)),now=Math.sqrt(g.next)*100,lr=Math.sqrt(g.V)*100,x=now/lr;
+ el.innerHTML=`<h2>GARCH(1,1) volatility</h2><p class=sub>Agli candle ki expected volatility <b>${now.toFixed(3)}%</b>, average ${lr.toFixed(3)}% (${x.toFixed(2)}×) — ${x>1.25?'market abhi tez hai':x<.8?'market abhi shaant hai':'normal'}.<br>alpha ${g.a.toFixed(3)}, beta ${g.b.toFixed(3)}, persistence ${(g.a+g.b).toFixed(3)}. Ye direction nahi batata.</p><h2>Correlation</h2><div class=row><input id=csym list=sy value=ETHUSDT style="width:130px"><button onclick="corr()">Check correlation</button></div><p class=sub id=cres></p>`}
+async function corr(){const out=$('cres'),o=$('csym').value.trim().toUpperCase();out.textContent='Loading…';
+ try{const d=await post('/api/backtest',{...req(),symbol:o}),B=new Map(rets(d.candles)),P=rets(LASTD.candles).filter(x=>B.has(x[0])).map(x=>[x[1],B.get(x[0])]);
+  if(P.length<30){out.textContent='Matching candles kam hain ('+P.length+').';return}
+  const cr=Q=>{const n=Q.length,ma=Q.reduce((s,q)=>s+q[0],0)/n,mb=Q.reduce((s,q)=>s+q[1],0)/n;let u=0,v=0,w=0;for(const [a,b] of Q){u+=(a-ma)*(b-mb);v+=(a-ma)**2;w+=(b-mb)**2}return (u/Math.sqrt(v*w)).toFixed(2)};
+  out.textContent=`${o} ke saath: poore data par ${cr(P)} (${P.length} candles), aakhri 100 candles par ${cr(P.slice(-100))}. +1 = saath chalte hain, 0 = koi linear rishta nahi, −1 = ulte.`}
+ catch(e){out.textContent='⚠ '+e.message}}
 function drawPerf(){const d=LASTD;if(!d||!d.trades||!d.trades.length){$('perf').innerHTML=d?'<p class=sub>No trades — nothing to break down.</p>':'';return}
  const B=perfBuckets(d.trades),DN=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],MN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],mk=Object.keys(B.M).sort();
  const hr=perfRows('By hour',B.H.map((a,h)=>[String(h).padStart(2,'0')+':00',a])),dy=perfRows('By weekday',DN.map(x=>[x,B.D[x]])),mo=perfRows('By month',mk.map(k=>[k,B.M[k]])),cm=mk.length>12?perfRows('By calendar-month',MN.map((x,i)=>[x,B.C[String(i+1).padStart(2,'0')]||[]])):null;
