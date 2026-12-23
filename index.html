@@ -61,7 +61,7 @@ details>summary{padding:4px 0}.risk button.on,.risk .on{background:var(--a);bord
 <div class=row><input id=mcn type=number value=1000 title="Simulations"><select id=mcm><option value=bootstrap>Resample trades</option><option value=shuffle>Shuffle order</option></select><button onclick="mc()">Run Monte Carlo</button></div>
 <div class=row style="margin-top:14px"><button class=pri onclick="run()">Run backtest</button><button onclick="opt()">Optimize</button><button onclick="oosRun()">IS / OOS test</button><button onclick="wfRun()">Walk-forward</button></div><div id=msg></div></aside>
 <main><div class=cards id=cards></div><div class=row id=ctb></div><div class=row id=leg></div><div id=gxi class=sub style="margin:2px 0 6px"></div><div class=ch id=pc></div><div id=osc></div><div class=row id=etb></div><div class=ch id=ec style="height:260px"></div>
-<div id=stk></div><div id=ka></div><div id=gc></div><div id=perf></div><div id=mcres></div><div id=oosres></div><div id=wfres></div><div id=ores></div><h2>Trades</h2><div class=box id=T></div></main>
+<div id=stk></div><div id=ka></div><div id=gc></div><div id=pf></div><div id=perf></div><div id=mcres></div><div id=oosres></div><div id=wfres></div><div id=ores></div><h2>Trades</h2><div class=box id=T></div></main>
 <script>
 const $=id=>document.getElementById(id);
 const KINDS={close:0,open:0,high:0,low:0,volume:0,ema:1,sma:1,supertrend:1,vwap:0,vwap_h:0,vwap_l:0,adx:1,plus_di:1,minus_di:1,hh:1,ll:1,rsi:1,macd:0,macd_sig:0,stoch:1,cci:1,roc:1,atr:1,bb_up:1,bb_lo:1,body_pct:0,range_pct:0,vol_sma:1,vwap_up1:0,vwap_lo1:0,vwap_up2:0,vwap_lo2:0,vwap_up3:0,vwap_lo3:0,or_high:3,or_low:3,vp_poc:1,vp_vah:1,vp_val:1,day_open:0,day_high:0,day_low:0,pw_high:0,pw_low:0,prev_high:0,prev_low:0,prev_close:0,pd_high:0,pd_low:0,pd_close:0,bull_candle:0,bear_candle:0,bull_engulf:0,bear_engulf:0,hammer:0,shooting_star:0,doji:0,inside_bar:0,hour:0,dow:0,num:2};
@@ -145,7 +145,7 @@ const mk=(el,x={})=>LightweightCharts.createChart(el,{autoSize:true,layout:{back
 let pc,ec,cs,eqs;
 function show(d){histAdd(d.metrics);const m=d.metrics,f=(v,s='')=>`<span class="${v>=0?'pos':'neg'}">${v}${s}</span>`;
  $('cards').innerHTML=[['Net return',f(m.ret,'%')],['Buy & hold',f(m.bh,'%')],['Max drawdown',f(m.dd,'%')],['Win rate',m.win+'%'],['Profit factor',m.pf],['Sharpe',m.sharpe],['Trades',m.trades,`${m.nw} wins / ${m.trades-m.nw} losses`],['Avg R:R',m.rr,`avg win ${m.aw}% · avg loss ${m.al}%`],['Max win streak',m.mws??'–',`${m.mws??0} wins in a row · P&L +${m.mws_pnl??0}`],['Max loss streak',m.mls??'–',`${m.mls??0} losses in a row · P&L ${m.mls_pnl??0}`],['Avg trade',f(m.avg,'%')],['Net P&L',f(+(m.final-(+S.capital||10000)).toFixed(2),'')],['Final equity',m.final]].map(([a,b,c])=>`<div class=card><small>${a}</small><b>${b}</b>${c?`<small>${c}</small>`:''}</div>`).join('');
- cs.setData(d.candles);LASTD=d;drawEq();drawStk(d.streaks);drawKA(d);drawGC(d);drawPerf();LASTC=d.candles;drawOv(d.overlays||[]);ctbRender();
+ cs.setData(d.candles);LASTD=d;drawEq();drawStk(d.streaks);drawKA(d);drawGC(d);drawPF();drawPerf();LASTC=d.candles;drawOv(d.overlays||[]);ctbRender();
  const mk2=[];d.trades.forEach(t=>{const L=t.side==='long';mk2.push({time:t.t0,position:L?'belowBar':'aboveBar',color:'#3b82f6',shape:L?'arrowUp':'arrowDown'},{time:t.t1,position:L?'aboveBar':'belowBar',color:t.pnl>0?'#22c55e':'#ef4444',shape:'circle'})});
  cs.setMarkers(mk2.sort((a,b)=>a.time-b.time));const fit=()=>{pc.timeScale().fitContent();ec.timeScale().fitContent()};fit();setTimeout(fit,80);
  $('T').innerHTML=`<table><tr><th>#</th><th>Side</th><th>Entry time</th><th>Entry</th><th>Exit</th><th>PnL</th><th>%</th><th>Exit by</th></tr>`+d.trades.map((t,i)=>[i+1,t,t]).reverse().map(([i,t])=>`<tr><td>${i}</td><td>${t.side}</td><td>${new Date(t.t0*1000).toLocaleString()}</td><td>${t.entry.toFixed(4)}</td><td>${t.exit.toFixed(4)}</td><td class="${t.pnl>=0?'pos':'neg'}">${t.pnl.toFixed(2)}</td><td>${t.pct.toFixed(2)}</td><td>${t.why}</td></tr>`).join('')+`</table>`}
@@ -350,6 +350,74 @@ async function corr(){const out=$('cres'),o=$('csym').value.trim().toUpperCase()
   const cr=Q=>{const n=Q.length,ma=Q.reduce((s,q)=>s+q[0],0)/n,mb=Q.reduce((s,q)=>s+q[1],0)/n;let u=0,v=0,w=0;for(const [a,b] of Q){u+=(a-ma)*(b-mb);v+=(a-ma)**2;w+=(b-mb)**2}return (u/Math.sqrt(v*w)).toFixed(2)};
   out.textContent=`${o} ke saath: poore data par ${cr(P)} (${P.length} candles), aakhri 100 candles par ${cr(P.slice(-100))}. +1 = saath chalte hain, 0 = koi linear rishta nahi, −1 = ulte.`}
  catch(e){out.textContent='⚠ '+e.message}}
+const PF=[
+{f:'FTMO',n:'2-Step',k:'2',t:[10,5],d:5,m:10,mt:'static',md:4},
+{f:'FTMO',n:'2-Step Aggressive',k:'2',t:[20,10],d:10,m:20,mt:'static',md:4},
+{f:'FTMO',n:'1-Step',k:'1',t:[10],d:3,m:10,mt:'eod',md:0},
+{f:'FTMO',n:'Instant',k:'I',t:[5],d:3,m:10,mt:'bal',lk:false,md:0},
+{f:'Alpha Capital',n:'Alpha One (1-Step)',k:'1',t:[10],d:4,m:6,mt:'bal',md:1},
+{f:'Alpha Capital',n:'Alpha Pro 10% (2-Step)',k:'2',t:[10,5],d:5,m:10,mt:'static',md:3},
+{f:'Alpha Capital',n:'Alpha Pro 8% (2-Step)',k:'2',t:[8,5],d:4,m:8,mt:'static',md:3},
+{f:'Alpha Capital',n:'Alpha Pro 6% (2-Step)',k:'2',t:[6,6],d:3,m:6,mt:'static',md:3},
+{f:'Alpha Capital',n:'Alpha Swing (2-Step)',k:'2',t:[10,5],d:5,m:10,mt:'static',md:0},
+{f:'Alpha Capital',n:'Alpha Three (3-Step)',k:'3',t:[8,4,4],d:4,m:6,mt:'static',md:3},
+{f:'Alpha Capital',n:'Alpha Direct (Instant)',k:'I',t:[3],d:3,m:5,mt:'bal',md:0},
+{f:'The5ers',n:'Hyper Growth (1-Step)',k:'1',t:[10],d:3,dp:1,m:6,mt:'static',md:0},
+{f:'The5ers',n:'Pro Growth (1-Step)',k:'1',t:[10],d:3,m:6,mt:'static',md:3},
+{f:'The5ers',n:'High Stakes Classic (2-Step)',k:'2',t:[8,5],d:5,m:10,mt:'static',md:3},
+{f:'The5ers',n:'High Stakes New (2-Step)',k:'2',t:[10,5],d:5,m:10,mt:'static',md:3},
+{f:'The5ers',n:'Bootcamp (3-Step)',k:'3',t:[6,6,6],d:100,m:5,mt:'static',md:0},
+{f:'The5ers',n:'Instant',k:'I',t:[5],d:100,m:6,mt:'static',md:0},
+{f:'FundedNext',n:'Stellar 2-Step',k:'2',t:[8,5],d:5,m:10,mt:'static',md:5},
+{f:'FundedNext',n:'Stellar 1-Step',k:'1',t:[10],d:3,m:6,mt:'static',md:2},
+{f:'FundedNext',n:'Stellar Lite (2-Step)',k:'2',t:[8,4],d:4,m:8,mt:'static',md:2},
+{f:'FundedNext',n:'Stellar Instant',k:'I',t:[5],d:100,m:6,mt:'bal',md:0},
+{f:'Funding Pips',n:'2-Step Standard',k:'2',t:[8,5],d:5,m:10,mt:'static',md:3},
+{f:'Funding Pips',n:'2-Step Pro',k:'2',t:[6,6],d:3,m:6,mt:'static',md:2},
+{f:'Funding Pips',n:'1-Step',k:'1',t:[10],d:3,m:6,mt:'bal',md:3},
+{f:'Funding Pips',n:'Zero (Instant)',k:'I',t:[3],d:3,m:5,mt:'bal',md:0},
+{f:'Maven',n:'1-Step',k:'1',t:[8],d:3,m:5,mt:'bal',md:0},
+{f:'Maven',n:'2-Step',k:'2',t:[8,5],d:4,m:8,mt:'static',md:3},
+{f:'Maven',n:'3-Step',k:'3',t:[3,3,3],d:2,m:3,mt:'static',md:0},
+{f:'Maven',n:'OMO 2-Step',k:'2',t:[6,8],d:4,m:8,mt:'static',md:4},
+{f:'Maven',n:'Instant',k:'I',t:[3],d:2,m:3,mt:'bal',md:0},
+{f:'E8 Markets',n:'E8 One (1-Step, 6% DD)',k:'1',t:[9],d:4,m:6,mt:'bal',md:0},
+{f:'E8 Markets',n:'E8 Pro (1-Step)',k:'1',t:[8],d:2.5,m:8,mt:'static',md:0},
+{f:'E8 Markets',n:'E8 Classic (1-Step)',k:'1',t:[8],d:2,m:4,mt:'static',md:0}];
+let PFD=null;
+function pfPrep(d){const T=d.candles.map(c=>c.time),n=T.length,E=d.equity.map(x=>x.value),r=new Float64Array(n),day=new Int32Array(n),td=new Uint8Array(n);
+ for(let i=0;i<n;i++){day[i]=Math.floor(T[i]/86400);r[i]=i&&E[i-1]>0?E[i]/E[i-1]-1:0}
+ const ds=new Set();(d.trades||[]).forEach(t=>{ds.add(Math.floor(t.t0/86400));ds.add(Math.floor(t.t1/86400))});for(let i=0;i<n;i++)td[i]=ds.has(day[i])?1:0;
+ let st=[];for(let i=0;i<n;i++)if(i===0||day[i]!==day[i-1])st.push(i);const k=Math.max(1,Math.ceil(st.length/300));st=st.filter((_,j)=>j%k===0);
+ const L=(d.trades||[]).filter(t=>t.pnl<0);return {n,r,day,td,st,days:day[n-1]-day[0]+1,al:L.length?L.reduce((a,t)=>a-t.ret,0)/L.length*100:0}}
+function pfSim(f,m,s,lim,D){const {n,r,day,td}=D,P=f.t,lk=f.lk!==false;let ph=0,E=1,dayS=1,cd=day[s],eod=1,bal=1,tdn=0,ltd=-1,frz=-1;const sd=day[s],tl=f.tl?Math.min(f.tl,lim):lim;
+ for(let i=s;i<n;i++){if(day[i]!==cd){eod=Math.max(eod,E);dayS=E;cd=day[i];if(cd-sd>=tl)return {o:'time'}}
+  if(frz!==cd){E*=1+m*r[i];if(E<0)E=0}
+  if(td[i]&&day[i]!==ltd){tdn++;ltd=day[i]}
+  if(f.d<100&&E<=dayS-f.d/100){if(f.dp)frz=cd;else return {o:'daily'}}
+  bal=Math.max(bal,E);const pk=f.mt==='eod'?eod:bal,fl=f.mt==='static'?1-f.m/100:(lk?Math.min(1,pk-f.m/100):pk-f.m/100);
+  if(E<=fl)return {o:'overall'};
+  if(E>=1+P[ph]/100&&tdn>=f.md){ph++;if(ph===P.length)return {o:'pass',days:day[i]-sd+1};E=1;dayS=1;eod=1;bal=1;tdn=0;ltd=-1}}
+ return {o:'inc'}}
+function pfEval(f,m,lim,D){const c={pass:0,daily:0,overall:0,time:0},ds=[];for(const s of D.st){const x=pfSim(f,m,s,lim,D);if(x.o==='inc')continue;c[x.o]++;if(x.o==='pass')ds.push(x.days)}
+ const n=c.pass+c.daily+c.overall+c.time;ds.sort((a,b)=>a-b);return {n,...c,med:ds.length?ds[Math.floor(ds.length/2)]:null}}
+function pfRun(){const el=$('pfr');el.textContent='Chal raha hai…';setTimeout(pfGo,40)}
+function pfGo(){const el=$('pfr'),m0=+$('pfm').value||1,lim=Math.max(1,+$('pfd').value||60),best=$('pfb').checked,kf=$('pfk').value,ff=$('pff').value;
+ if(!LASTD||!LASTD.equity){el.innerHTML='Pehle Run backtest karo.';return}
+ const D=PFD=pfPrep(LASTD),c1=+$('pft1').value;let F=PF.filter(f=>(kf==='all'||f.k===kf)&&(ff==='all'||f.f===ff));
+ if(c1>0)F.push({f:'Custom',n:'meri rules',k:'1',t:[c1,+$('pft2').value||0].filter(x=>x>0),d:+$('pfdd').value||100,m:+$('pfmd').value||100,mt:$('pfmt').value,md:+$('pfmn').value||0});
+ const G=[.25,.5,.75,1,1.25,1.5,2,2.5,3,4],R=F.map(f=>{let m=m0,x=pfEval(f,m,lim,D);
+  if(best){for(const g of G){const y=pfEval(f,g,lim,D);if(y.n&&(!x.n||y.pass/y.n>x.pass/x.n+1e-9)){x=y;m=g}}}
+  return {f,m,x,p:x.n?x.pass/x.n*100:-1}});
+ R.sort((a,b)=>b.p-a.p||(a.x.med??1e9)-(b.x.med??1e9));
+ const pc=(v,n)=>n?(v/n*100).toFixed(0)+'%':'–',KN={1:'1-Step',2:'2-Step',3:'3-Step',I:'Instant'};
+ const warn=D.days<lim*2?`<p class=sub>⚠ Data sirf ${D.days} din ka hai, jabki limit ${lim} din hai. Natije kamzor honge: candles ya date range badhao.</p>`:'';
+ el.innerHTML=warn+`<p class=sub>${D.st.length} alag start-dates test hui. 1× par ek losing trade ka avg nuksan ${D.al.toFixed(2)}% hai.</p><div style="overflow-x:auto"><table><tr><th>#</th><th>Firm</th><th>Plan</th><th>Pass</th><th>Daily DD fail</th><th>Overall DD fail</th><th>Time fail</th><th>Median din</th><th>Risk ×</th><th>Avg loss/trade</th></tr>`+
+ R.map((o,i)=>{const x=o.x,v=o.p>=60?'pos':o.p>=30?'':'neg';return `<tr><td>${i+1}</td><td>${o.f.f}</td><td>${o.f.n}</td><td class="${v}">${x.n?o.p.toFixed(0)+'%':'–'}</td><td>${pc(x.daily,x.n)}</td><td>${pc(x.overall,x.n)}</td><td>${pc(x.time,x.n)}</td><td>${x.med??'–'}</td><td>${o.m}×</td><td>${(D.al*o.m).toFixed(2)}%</td></tr>`}).join('')+`</table></div><p class=sub>Risk × = position size / lot ka guna (size_pct ko itne se guna karo). Pass 60%+ achha, 30% se kam kamzor. Instant plan mein "Pass" ka matlab hai pehle payout jitna profit (3 se 5%) bina limit toote kama lena.</p>`}
+function drawPF(){const FM=[...new Set(PF.map(f=>f.f))];$('pf').innerHTML=`<h2>Prop firm challenge check</h2><div class=row><label class=sub>Risk ×</label><input id=pfm type=number value=1 step=.25 style="width:70px"><label class=sub>Max din</label><input id=pfd type=number value=60 style="width:70px"><label class=sub><input id=pfb type=checkbox> har plan ka best risk</label></div>
+ <div class=row><select id=pfk><option value=all>Sab type</option><option value=1>1-Step</option><option value=2>2-Step</option><option value=3>3-Step</option><option value=I>Instant</option></select><select id=pff><option value=all>Sab firms</option>${FM.map(x=>`<option>${x}</option>`).join('')}</select><button onclick="pfRun()">Check</button></div>
+ <details><summary class=sub>Apni custom rules</summary><div class=row><input id=pft1 type=number placeholder="Target1 %" style="width:90px"><input id=pft2 type=number placeholder="Target2 %" style="width:90px"><input id=pfdd type=number placeholder="Daily DD %" style="width:90px"><input id=pfmd type=number placeholder="Max DD %" style="width:90px"><select id=pfmt><option value=static>static</option><option value=eod>trailing EOD</option><option value=bal>trailing</option></select><input id=pfmn type=number placeholder="Min days" style="width:90px"></div></details><div id=pfr></div>
+ <p class=sub>Rules internet se liye gaye hain aur badalte rehte hain: challenge kharidne se pehle firm ki official site par check karo. Daily reset UTC 00:00 maana hai, DD candle equity se naapa hai. Best-risk ke saath saare plan ek saath chalane mein phone par kuch second lagte hain, to type ya firm chun lo.</p>`}
 function drawPerf(){const d=LASTD;if(!d||!d.trades||!d.trades.length){$('perf').innerHTML=d?'<p class=sub>No trades — nothing to break down.</p>':'';return}
  const B=perfBuckets(d.trades),DN=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],MN=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],mk=Object.keys(B.M).sort();
  const hr=perfRows('By hour',B.H.map((a,h)=>[String(h).padStart(2,'0')+':00',a])),dy=perfRows('By weekday',DN.map(x=>[x,B.D[x]])),mo=perfRows('By month',mk.map(k=>[k,B.M[k]])),cm=mk.length>12?perfRows('By calendar-month',MN.map((x,i)=>[x,B.C[String(i+1).padStart(2,'0')]||[]])):null;
