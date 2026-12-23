@@ -31,8 +31,8 @@ details>summary{padding:4px 0}.risk button.on,.risk .on{background:var(--a);bord
 <div class=row><input id=ci style="flex:1;width:auto;min-width:140px" placeholder="e.g. long when ema 9 crosses above ema 21, sl 1% tp 2%" onkeydown="if(event.key==='Enter')chat()"><button class=pri onclick="chat()">Send</button></div>
 <h3>📚 Library</h3>
 <div class=row><button id=tt onclick="libTab('tpl')">⭐ Templates</button><button id=th onclick="libTab('hist')">🕘 History</button></div>
-<div id=lib class=box style="padding:4px 8px;margin:6px 0"></div>
-<div class=row><button onclick="tplSave()">★ Save template</button><button onclick="svExport()">Export current</button><button onclick="svBackup()">Backup all</button><button onclick="$('imp').click()">Import</button><button onclick="histClear()">Clear history</button><input id=imp type=file accept=".json,application/json" hidden onchange="svImport(this)"></div>
+<div id=lib class=box style="padding:4px 8px;margin:6px 0"></div><div id=cp></div>
+<div class=row><button onclick="tplSave()">★ Save template</button><button onclick="svExport()">Export current</button><button onclick="cpShow('hi')">Colab prompt</button><button onclick="svBackup()">Backup all</button><button onclick="$('imp').click()">Import</button><button onclick="histClear()">Clear history</button><input id=imp type=file accept=".json,application/json" hidden onchange="svImport(this)"></div>
 <h3>Market (Binance)</h3>
 <div class=row><input id=sym list=sy value=BTCUSDT style="width:130px"><datalist id=sy><option value=NQ><option value=ES><option value=GOLD></datalist><select id=tf></select><input id=n type=number value=3000 title="Candles (max 50000)"></div>
 <div class=row id=qs><button onclick="$('sym').value='NQ';ctbRender()">NQ</button><button onclick="$('sym').value='ES';ctbRender()">S&amp;P (ES)</button><button onclick="$('sym').value='GOLD';ctbRender()">Gold</button><button onclick="$('sym').value='BTCUSDT';ctbRender()">BTC</button><button onclick="$('sym').value='ETHUSDT';ctbRender()">ETH</button></div>
@@ -163,6 +163,86 @@ const SYM={'>':'>','<':'<',x_up:'↗',x_dn:'↘'};
 function desc(s){const g=(k,t)=>s[k]&&s[k].rules.length?t+s[k].rules.map(r=>isPat(r)?PN[r.l.k]:`${opn(r.l)} ${SYM[r.op]} ${opn(r.r)}`).join(s[k].logic==='OR'?' | ':' & '):'';
  return [g('arm_long','Arm L: '),g('entry_long','Long: '),g('arm_short','Arm S: '),g('entry_short','Short: '),g('exit_long','Exit L: '),g('exit_short','Exit S: ')].filter(Boolean).join('  ·  ')+(usesRR(s)?`  ·  SL ${s.sl_mode==='candle'?'signal candle':'level'}, RR ${s.rr??1}`:(s.sl_pct?`  ·  SL ${s.sl_pct}%`:'')+(s.tp_pct?` TP ${s.tp_pct}%`:''))+(s.entry_mode==='break'?'  ·  entry on break':'')+(s.stop_after_tp?'  ·  1 TP/day':'')+(s.hedge?'  ·  hedge':'')+(s.arm_cancel?'  ·  cancel on opposite':'')+(s.no_weekend?'  ·  no weekend':'')+(s.max_sl_day?`  ·  max ${s.max_sl_day} SL/day`:'')+(s.slip_pct?`  ·  slip ${s.slip_pct}%`:'')+(s.be_r?`  ·  BE ${s.be_r}R`:'')+(s.trail_r?`  ·  trail ${s.trail_r}R`:'')+(s.trail_atr?`  ·  trail ${s.trail_atr}ATR`:'')+(s.ptp_r?`  ·  partial ${s.ptp_pct||50}% @${s.ptp_r}R`:'')+(s.max_bars?`  ·  max ${s.max_bars} bars`:'')+(s.risk_pct?`  ·  risk ${s.risk_pct}%`:'')+(s.entry_level_long?`  ·  Long retest ${opn(s.entry_level_long)}`:'')+(s.entry_level_short?`  ·  Short retest ${opn(s.entry_level_short)}`:'')}
 const ago=t=>{const m=Math.round((Date.now()-t)/6e4);return m<1?'just now':m<60?m+' min ago':m<1440?Math.round(m/60)+' h ago':Math.round(m/1440)+' d ago'};
+const INDN={ema:'ema = close.ewm(span=p, adjust=False).mean()',sma:'sma = close.rolling(p).mean()',vol_sma:'vol_sma = volume.rolling(p).mean()',
+rsi:'rsi (Wilder): d=close.diff(); up=d.clip(lower=0).ewm(alpha=1/p,adjust=False).mean(); dn=(-d.clip(upper=0)).ewm(alpha=1/p,adjust=False).mean(); 100-100/(1+up/dn)',
+atr:'atr = TR.ewm(alpha=1/p, adjust=False).mean(), TR = max(h-l, |h-prev close|, |l-prev close|)',
+hh:'hh = high.rolling(p).max().shift(1) (highest high of the previous p candles, current candle excluded)',ll:'ll = low.rolling(p).min().shift(1)',
+vwap:'vwap = cumsum((h+l+c)/3*volume)/cumsum(volume), reset each day',vwap_h:'vwap_h = cumsum(high*volume)/cumsum(volume), reset each day',vwap_l:'vwap_l = cumsum(low*volume)/cumsum(volume), reset each day',
+bb_up:'bb_up = sma(p) + 2*close.rolling(p).std()',bb_lo:'bb_lo = sma(p) - 2*close.rolling(p).std()',
+macd:'macd = ema12 - ema26 (adjust=False)',macd_sig:'macd_sig = macd.ewm(span=9, adjust=False).mean()',
+stoch:'stoch = 100*(close-lowest low p)/(highest high p - lowest low p)',cci:'cci: tp=(h+l+c)/3; (tp-tp.rolling(p).mean())/(0.015*mean absolute deviation, rolling p)',roc:'roc = close.pct_change(p)*100',
+adx:'adx/plus_di/minus_di: Wilder smoothing alpha=1/p of TR, +DM, -DM (DM: up=h.diff(), dn=-l.diff())',supertrend:'supertrend: ATR(p) Wilder x multiplier 3 on (h+l)/2 bands, bullish when close > line',
+prev_high:'prev_high/prev_low/prev_close = previous candle high/low/close',pd_high:'pd_high/pd_low/pd_close = previous trading day high/low/close',day_open:'day_open = open of the first candle of the day',
+day_high:'day_high/day_low = high/low of the day so far (current candle excluded)',pw_high:'pw_high/pw_low = previous week high/low',hour:'hour = UTC hour',dow:'dow = day of week (0=Mon)',
+body_pct:'body_pct = |close-open|/open*100',range_pct:'range_pct = (high-low)/open*100',
+vwap_up1:'vwap_up n / vwap_lo n = daily VWAP +/- n * volume-weighted std dev of typical price',
+bull_candle:'candle patterns (0/1): bull c>o; bear c<o; bull_engulf (c>o)&(pc<po)&(c>=po)&(o<=pc); bear_engulf mirror; hammer lower wick>=2*body & upper wick<=0.25*range; shooting_star mirror; doji body<=0.1*range; inside_bar h<prev h & l>prev l'};
+const INDA={vwap_lo1:'vwap_up1',vwap_up2:'vwap_up1',vwap_lo2:'vwap_up1',vwap_up3:'vwap_up1',vwap_lo3:'vwap_up1',plus_di:'adx',minus_di:'adx',prev_low:'prev_high',prev_close:'prev_high',pd_low:'pd_high',pd_close:'pd_high',day_low:'day_high',pw_low:'pw_high',bear_candle:'bull_candle',bull_engulf:'bull_candle',bear_engulf:'bull_candle',hammer:'bull_candle',shooting_star:'bull_candle',doji:'bull_candle',inside_bar:'bull_candle'};
+function cpInd(j){const u=new Set();for(const m of j.matchAll(/"k":"([a-z_0-9]+)"/g)){const k=INDA[m[1]]||m[1];if(k!=='close'&&k!=='open'&&k!=='high'&&k!=='low'&&k!=='volume'&&k!=='num')u.add(k)}
+ return [...u].map(k=>INDN[k]||(k+': ask me for the formula')).join('\n')}
+function cpText(lang){const e=snap(),m=LASTM,hi=lang==='hi',j=JSON.stringify(e.S),ds=desc(e.S);
+ const bn=/^[A-Z0-9]+(USDT|USDC|BUSD|BTC)(\.P)?$/.test((e.sym||'').toUpperCase());
+ const src=bn?'Binance SPOT klines (https://data-api.binance.vision/api/v3/klines, futures/perp नहीं), आख़िरी बन रही कैंडल हटा दो, दिन UTC से बदलता है':(/^(NQ|ES|GOLD|XAU)/i.test(e.sym||'')?'Yahoo futures (NQ=NQ=F, ES=ES=F, GOLD=GC=F), दिन शाम 18:00 न्यूयॉर्क से बदलता है':'मेरा CSV या कोई मुफ़्त स्रोत');
+ const res=m?`QuantLab का रिज़ल्ट (मिलान के लिए): return ${m.ret}%, max drawdown ${m.dd}%, trades ${m.trades}, profit factor ${m.pf}`:'';
+ const rng=e.d1||e.d2?`${e.d1||'शुरू'} से ${e.d2||'आज'} तक`:`आख़िरी ${e.n} कैंडल`;
+ const ie=cpInd(j)?(hi?'इंडिकेटर के फ़ॉर्मूले (pandas में ऐसे ही लिखना):\n':'Indicator formulas (write them exactly like this in pandas):\n')+cpInd(j):'';
+ const H=`मुझे इस स्ट्रेटजी का Python बैकटेस्ट चाहिए जो मेरे फ़ोन पर Google Colab में चले। सिर्फ़ एक कोड सेल देना जिसे मैं सीधे पेस्ट करके रन कर सकूँ (सबसे ऊपर pip install की लाइन हो) और कोड में कमेंट हिंदी में लिखना।
+
+मार्केट: ${e.sym} | टाइमफ़्रेम: ${e.tf} | डेटा: ${rng} | डेटा सोर्स: ${src}
+स्ट्रेटजी (सरल भाषा में): ${ds}
+Direction, SL/TP, fee, capital, size और leverage नीचे JSON में हैं। JSON को बिल्कुल वैसा ही फ़ॉलो करना, कुछ बदलना मत।
+
+Strategy JSON:
+${j}
+
+JSON कैसे पढ़ें: हर rule {l, op, r} है (बायाँ मान, ऑपरेटर, दायाँ मान)। op: ">" ऊपर, "<" नीचे, "x_up" नीचे से ऊपर cross, "x_dn" ऊपर से नीचे cross। मान में k = indicator का नाम (ema, sma, rsi, close, hh = highest high, ll = lowest low, vwap आदि), p = उसकी period, v = तय संख्या। logic AND का मतलब सारे rules सच हों, OR का मतलब कोई एक। entry_long/entry_short = एंट्री सिग्नल, exit_long/exit_short = indicator से exit, arm_long/arm_short = वो setup जो एंट्री से पहले सच हो चुका हो (ख़ाली हो तो छोड़ दो)। sl_pct और tp_pct एंट्री प्राइस से % में हैं (0 = बंद)। fee_pct हर side की fee है। size_pct = capital का कितना % लगाना है।
+
+${ie}
+
+इंजन के नियम (QuantLab के असली कोड से, इन्हें वैसे ही लगाना):
+1. सिग्नल पिछली बंद कैंडल (i-1) पर बनता है और एंट्री अगली कैंडल (i) के open पर होती है। एक समय में एक ही position (hedge बंद हो तो)।
+2. Exit: exit सिग्नल या उल्टा एंट्री सिग्नल आए तो अगली कैंडल के open पर position बंद। उल्टा सिग्नल आने पर direction both हो तो वहीं reverse हो जाता है।
+3. SL/TP एंट्री प्राइस से % में लगते हैं और एंट्री वाली कैंडल से ही चेक होते हैं। कैंडल के high/low से चेक करो, दोनों एक ही कैंडल में लगें तो SL पहले। गैप हो तो SL का भाव (long में) min(SL, open) और TP का भाव max(TP, open) है, short में उल्टा।
+4. Position size = मौजूदा equity × size_pct/100 × leverage ÷ entry price। equity compound होती है। Fee दोनों तरफ़ लगती है: fee_pct/100 × qty × price (एंट्री पर और exit पर)। pnl में दोनों fee घटती हैं। trade % = pnl ÷ (qty × entry) × 100।
+5. आख़िर में position खुली रह जाए तो आख़िरी कैंडल के close पर बंद करो। इंडिकेटर के लिए 500 कैंडल पहले का डेटा भी लो ताकि warm-up हो जाए।
+6. अगर JSON में entry_mode "break" है: लॉन्ग में तभी एंट्री जब अगली कैंडल signal कैंडल का high तोड़े (भाव max(open, signal high)); short में low तोड़े (भाव min(open, signal low))। sl_mode "candle" है तो SL = signal कैंडल का low (long) या high (short), और TP = rr × (entry-SL की दूरी)।
+7. stop_after_tp = उस दिन TP लगने के बाद नई एंट्री नहीं; max_trades_day = एक दिन में अधिकतम trades।
+8. अगर JSON में arm_long/arm_short के rules हैं या hedge, slip_pct, be_r, trail_r, trail_atr, ptp_r, max_bars, risk_pct, hours_from, cooldown जैसी advanced keys हैं, तो advanced इंजन चलता है: stop/target ठीक अपने भाव पर भरते हैं (SL पहले), arm सच होने पर setup चालू होता है, फिर trigger कैंडल (entry rule सच) और उसके अगली कैंडल को trigger कैंडल का high (long) या low (short) तोड़ना होता है; SL = trigger कैंडल का दूसरा सिरा, TP = rr × risk; setup सिर्फ़ एक कैंडल के लिए मान्य। इन keys का मतलब नाम से समझो और जो साफ़ न हो वो मुझसे पूछो।
+9. Metrics: max drawdown = equity curve का peak से सबसे बड़ा गिराव %। Profit factor = जीतों का योग ÷ |हारों का योग| (pnl ≤ 0 हार है)। Streak भी इसी तरह गिनो (pnl ≤ 0 हार), trades के बंद होने के क्रम में।
+
+आउटपुट में दिखाओ: total return %, max drawdown %, trades, win rate, profit factor, max SL streak, max win streak और equity curve का चार्ट।
+${res}
+अगर कोई indicator या rule समझ न आए तो अंदाज़ा लगाने से पहले मुझसे पूछो।`;
+ const En=`I want a Python backtest of this strategy that runs on Google Colab on my phone. Give me a single code cell I can paste and run directly (pip install line at the top), with clear comments.
+
+Market: ${e.sym} | Timeframe: ${e.tf} | Data: ${e.d1||e.d2?`${e.d1||'start'} to ${e.d2||'latest'}`:`latest ${e.n} candles`} | Data source: ${bn?'Binance SPOT klines (https://data-api.binance.vision/api/v3/klines, not futures/perp), drop the still-forming last candle, day changes at UTC midnight':(/^(NQ|ES|GOLD|XAU)/i.test(e.sym||'')?'Yahoo futures (NQ=NQ=F, ES=ES=F, GOLD=GC=F), day changes at 18:00 New York':'my CSV or any free source')}
+Strategy (plain words): ${ds}
+Direction, SL/TP, fee, capital, size and leverage are in the JSON below. Follow the JSON exactly and change nothing.
+
+Strategy JSON:
+${j}
+
+How to read the JSON: each rule is {l, op, r} (left value, operator, right value). op: ">" above, "<" below, "x_up" crosses above, "x_dn" crosses below. In a value, k = indicator name (ema, sma, rsi, close, hh = highest high, ll = lowest low, vwap etc.), p = its period, v = fixed number. logic AND means all rules true, OR means any one. entry_long/entry_short = entry signal, exit_long/exit_short = indicator exit, arm_long/arm_short = setup that must have been true before entry (ignore if empty). sl_pct and tp_pct are % from entry price (0 = off). fee_pct is per side. size_pct is the % of capital used.
+
+${ie}
+
+Engine rules (from the real QuantLab code, apply them exactly):
+1. A signal forms on the previous closed candle (i-1) and entry is at the open of candle i. One position at a time (unless hedge is on).
+2. Exit: an exit signal, or an opposite entry signal, closes the position at the next candle open. With direction "both" the opposite signal reverses there.
+3. SL/TP are % from the entry price and are checked from the entry candle itself, using candle high/low; if both hit in one candle, SL first. On a gap, the SL fill is min(SL, open) for longs and TP fill is max(TP, open) (mirrored for shorts).
+4. Position size = current equity x size_pct/100 x leverage / entry price. Equity compounds. Fee is charged on both sides: fee_pct/100 x qty x price (at entry and at exit); pnl is net of both. Trade % = pnl / (qty x entry) x 100.
+5. A position still open at the end is closed at the last candle close. Load 500 extra candles before the start for indicator warm-up.
+6. If entry_mode is "break": long enters only if the next candle breaks the signal candle high (fill max(open, signal high)); short if it breaks the low (fill min(open, signal low)). If sl_mode is "candle": SL = signal candle low (long) or high (short) and TP = rr x (entry-to-SL distance).
+7. stop_after_tp = no new entries that day after a TP; max_trades_day = max trades per day.
+8. If the JSON has arm_long/arm_short rules, or advanced keys such as hedge, slip_pct, be_r, trail_r, trail_atr, ptp_r, max_bars, risk_pct, hours_from, cooldown, the advanced engine applies: stops/targets fill exactly at their price (SL first); once the arm rule is true the setup is live, then a trigger candle (entry rule true) must be followed by a candle that breaks the trigger high (long) or low (short); SL = the other end of the trigger candle, TP = rr x risk; the setup is valid for one candle only. Infer the other keys from their names and ask me if unclear.
+9. Metrics: max drawdown = largest peak-to-trough fall of the equity curve in %. Profit factor = sum of wins / |sum of losses| (pnl <= 0 is a loss). Streaks use the same rule, in trade closing order.
+
+Output: total return %, max drawdown %, trades, win rate, profit factor, max SL streak, max win streak, and an equity curve chart.
+${m?`QuantLab result to compare with: return ${m.ret}%, max drawdown ${m.dd}%, trades ${m.trades}, profit factor ${m.pf}`:''}
+If any indicator or rule is unclear, ask me before guessing.`;
+ return hi?H:En}
+function cpShow(lang){const b=$('cp');b.innerHTML=`<div class=row><button onclick="cpShow('hi')" class="${lang==='hi'?'on':''}">हिंदी</button><button onclick="cpShow('en')" class="${lang==='en'?'on':''}">English</button><button onclick="cpCopy()">Copy</button></div><textarea id=cpt readonly style="width:100%;height:260px;font-size:12px;margin-top:6px"></textarea><p class=sub>Copy karke Claude mein paste karo, wo Colab ka code dega. Colab ka result QuantLab se thoda alag aaye to upar likhe assumptions check karna.</p>`;$('cpt').value=cpText(lang)}
+async function cpCopy(){const t=$('cpt');try{await navigator.clipboard.writeText(t.value)}catch(x){t.select();document.execCommand('copy')}busy('Copied ✓')}
 function histAdd(m){const e={...snap(),m,t:Date.now()},a=histAll();LASTM=m;LASTK=skey(e);if(a.length&&skey(a[0])===LASTK)a[0]=e;else a.unshift(e);wr(HK,a.slice(0,100));if(LT==='hist')libRender()}
 function libTab(t){LT=t;libRender()}
 function libRender(){const T=svAll(),H=histAll();$('tt').className=LT==='tpl'?'on':'';$('th').className=LT==='hist'?'on':'';
