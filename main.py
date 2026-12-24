@@ -1071,6 +1071,64 @@ def api_optimize(q: OptReq):
                            plat=None if pl is None else [int(pl[0]), int(pl[1])])
     return res
 
+class TfReq(OptReq):
+    tfs: list = []
+
+@app.post("/api/tfscan")
+def api_tfscan(q: TfReq):
+    """Run the same strategy (and, if parameters are given, the same parameter grid) on several timeframes over ONE common period."""
+    base_tf = q.interval if q.interval in TF else "1h"
+    tfs = [t for t in dict.fromkeys(str(x).strip().lower() for x in q.tfs) if t in TF]
+    if not tfs:
+        raise HTTPException(400, "Pick at least one timeframe")
+    if q.symbol.strip().upper().startswith("CSV:"):
+        raise HTTPException(400, "The timeframe scan needs a market symbol (an imported CSV file has only one timeframe)")
+    a, b = _dates(q)
+    b_eff = b or int(time.time() * 1000)
+    span_req = (b_eff - a) / 60000 if a is not None else q.candles * TF[base_tf]       # wanted period, in minutes
+    dropped = []
+    while True:                                          # one period that fits every timeframe: <= CAP candles on the finest, >= 100 on the coarsest
+        lo, hi = min(tfs, key=TF.get), max(tfs, key=TF.get)
+        span = span_req if a is not None else min(span_req, CAP * TF[lo])
+        if len(tfs) == 1 or (span / TF[lo] <= CAP and span / TF[hi] >= 100):
+            break
+        if a is not None:
+            far = lo if span / TF[lo] > CAP else hi
+        else:
+            far = max((lo, hi), key=lambda t: abs(math.log(TF[t] / TF[base_tf])))
+        tfs.remove(far)
+        dropped.append(far)
+    a_eff = a if a is not None else b_eff - int(span * 60000)
+    start_s = pd.Timestamp(a_eff, unit="ms", tz="UTC").strftime("%Y-%m-%d")
+    rows, dfs = [], {}
+    for tf in tfs:
+        try:
+            dfs[tf] = prep(q.copy(update=dict(interval=tf, start=start_s, end=q.end, candles=CAP)))
+            if len(dfs[tf]) < 50:
+                del dfs[tf]
+                rows.append(dict(tf=tf, error="not enough candles in this period", score=-1e18))
+        except HTTPException as e:
+            rows.append(dict(tf=tf, error=str(e.detail), score=-1e18))
+    if not dfs:
+        raise HTTPException(400, "No data for any of the chosen timeframes: " + "; ".join(f"{r['tf']}: {r['error']}" for r in rows))
+    ranges = _ranges(q.params) if q.params else []
+    if q.params:
+        lim = max(1, 6_000_000 // max(1, sum(len(d) for d in dfs.values())))   # combos allowed per timeframe (all timeframes share one time budget)
+        total, idxs = _idxs(ranges, q.mode, q.samples, lim, True)
+    else:
+        total, idxs = 1, [()]
+    top = []
+    for tf, df in dfs.items():
+        out = _run_combos(df, q.copy(update=dict(interval=tf)), q.params, ranges, idxs)
+        best = out[0] if out else None
+        rows.append(dict(tf=tf, candles=len(df), tested=len(idxs), kept=len(out), score=best["score"] if best else -1e17,
+                         best=None if not best else dict(params=best["params"], m=best["m"], score=best["score"])))
+        top += [dict(tf=tf, params=r["params"], m=r["m"], score=r["score"]) for r in out[:30]]
+    rows.sort(key=lambda r: -r["score"])
+    top.sort(key=lambda r: -r["score"])
+    t0 = min(int(d["t"].iloc[0]) for d in dfs.values()); t1 = max(int(d["t"].iloc[-1]) for d in dfs.values())
+    return dict(rows=rows, top=top[:30], dropped=dropped, t0=t0, t1=t1, total=total, tested=len(idxs))
+
 class WfReq(OptReq):
     windows: int = 5
     is_ratio: float = 3.0
