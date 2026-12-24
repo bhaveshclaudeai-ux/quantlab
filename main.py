@@ -28,6 +28,20 @@ def _get(path, params):
             err = str(e)
     raise HTTPException(502, f"Data source error (shared server IP may be rate-limited, try again in a few minutes): {err}")
 
+@app.get("/api/source")
+def api_source():
+    """Which Binance host does THIS server actually get data from? (shown in the UI; US servers are blocked by the global hosts)"""
+    out, used = [], None
+    for b in BASES:
+        try:
+            st = requests.get(b + "/api/v3/klines", params={"symbol": "BTCUSDT", "interval": "1h", "limit": 1}, timeout=8).status_code
+        except requests.RequestException as e:
+            st = str(e)[:40]
+        out.append(dict(host=b, status=st))
+        if st == 200 and used is None:
+            used = b
+    return dict(used=used, tried=out)
+
 @app.get("/api/symbols")
 def symbols():
     c = CACHE.get("sym")

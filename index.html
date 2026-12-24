@@ -59,7 +59,7 @@ details>summary{padding:4px 0}.risk button.on,.risk .on{background:var(--a);bord
 <div><label><input type=checkbox id=wfa style="width:auto"> Anchored (IS grows)</label></div></div>
 <h3>Monte Carlo</h3>
 <div class=row><input id=mcn type=number value=1000 title="Simulations"><select id=mcm><option value=bootstrap>Resample trades</option><option value=shuffle>Shuffle order</option></select><button onclick="mc()">Run Monte Carlo</button></div>
-<div class=row style="margin-top:14px"><button class=pri onclick="run()">Run backtest</button><button onclick="opt()">Optimize</button><button onclick="oosRun()">IS / OOS test</button><button onclick="wfRun()">Walk-forward</button></div><div id=msg></div></aside>
+<div class=row style="margin-top:14px"><button class=pri onclick="run()">Run backtest</button><button onclick="opt()">Optimize</button><button onclick="oosRun()">IS / OOS test</button><button onclick="wfRun()">Walk-forward</button></div><div id=msg></div><div id=dsrc class=sub style="margin-top:8px"></div></aside>
 <main><div class=cards id=cards></div><div class=row id=ctb></div><div class=row id=leg></div><div id=gxi class=sub style="margin:2px 0 6px"></div><div class=ch id=pc></div><div id=osc></div><div class=row id=etb></div><div class=ch id=ec style="height:260px"></div>
 <div id=stk></div><div id=ka></div><div id=gc></div><div id=pf></div><div id=perf></div><div id=mcres></div><div id=oosres></div><div id=wfres></div><div id=ores></div><h2>Trades</h2><div class=box id=T></div></main>
 <script>
@@ -467,5 +467,6 @@ function wfShow(d){if(WFCH){try{WFCH.remove()}catch(e){}}
 $('pre').innerHTML=Object.keys(PRE).map(k=>`<option>${k}</option>`).join('');
 $('tf').innerHTML=['1m','3m','5m','15m','30m','1h','2h','4h','1d'].map(k=>`<option ${k==='1h'?'selected':''}>${k}</option>`).join('');
 usePreset(Object.keys(PRE)[0]);libRender();ctbRender();csvList();say('a','Hi! Apni strategy words mein likho, jaise: “long when ema 9 crosses above ema 21 and rsi below 70, exit when rsi above 80, sl 1% tp 2%”. Candle patterns (hammer, bullish engulfing), previous day high/low, opening range (“15 min opening range from 13:30 utc”), volume profile (poc, vah, val), supertrend, adx, stoch, time window (between 8 and 20 utc) sab chalte hain. “new strategy” se reset.');
+fetch('/api/source').then(r=>r.json()).then(j=>{const u=j.used;$('dsrc').textContent='Data source: '+(u?u.replace('https://',''):'none reachable')+(u&&/binance\.us/.test(u)?' (Binance.US: small US market, differs from global Binance)':'')}).catch(()=>{});
 fetch('/api/symbols').then(r=>r.json()).then(s=>$('sy').innerHTML='<option value=NQ><option value=ES><option value=GOLD>'+s.map(x=>`<option value=${x}>`).join('')).catch(()=>{});
 </script></body></html>
