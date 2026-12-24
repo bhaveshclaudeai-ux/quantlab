@@ -547,12 +547,18 @@ def backtest_pro(df, s):
     def check(sd, i):
         p = P[sd]
         why = "trail" if p["tr"] else "be" if p["be"] else "sl"
+        first = p["ei"] == i
+        sl_ok = tp_ok = True
+        if first:        # entry candle: only count a stop/target the candle's OHLC path can reach AFTER the entry (O-L-H-C if bullish, O-H-L-C if bearish)
+            bull, e = c[i] >= o[i], p["ent"]
+            low_after, high_after = (not bull) or e <= o[i], bull or e >= o[i]
+            sl_ok, tp_ok = (low_after, high_after) if sd > 0 else (high_after, low_after)
         if sd > 0:
-            if p["sl"] is not None and l[i] <= p["sl"]: close(sd, i, p["sl"], why)
-            elif p["tp"] is not None and h[i] >= p["tp"]: close(sd, i, p["tp"], "tp", False)
+            if sl_ok and p["sl"] is not None and l[i] <= p["sl"]: close(sd, i, p["sl"] if first else min(p["sl"], o[i]), why)   # gap down: fill at the open
+            elif tp_ok and p["tp"] is not None and h[i] >= p["tp"]: close(sd, i, p["tp"] if first else max(p["tp"], o[i]), "tp", False)
         else:
-            if p["sl"] is not None and h[i] >= p["sl"]: close(sd, i, p["sl"], why)
-            elif p["tp"] is not None and l[i] <= p["tp"]: close(sd, i, p["tp"], "tp", False)
+            if sl_ok and p["sl"] is not None and h[i] >= p["sl"]: close(sd, i, p["sl"] if first else max(p["sl"], o[i]), why)
+            elif tp_ok and p["tp"] is not None and l[i] <= p["tp"]: close(sd, i, p["tp"] if first else min(p["tp"], o[i]), "tp", False)
 
     def manage(sd, i):                       # runs at the END of candle i; new stop applies from the next candle
         nonlocal eq
@@ -586,8 +592,8 @@ def backtest_pro(df, s):
         nonlocal eq
         if sl_candle or lvl_sl:
             risk = abs(px - slp)
-            if risk <= 0:
-                return
+            if risk <= 0 or (sd > 0 and slp >= px) or (sd < 0 and slp <= px):
+                return          # SL on the wrong side of entry (gap through the level): skip the trade
             sl_px, tp_px = slp, px + sd * rr * risk
         else:
             sl_px, tp_px = (px * (1 - sd * sl) if sl else None), (px * (1 + sd * tp) if tp else None)
@@ -743,8 +749,8 @@ def backtest(df, s):
             if side:
                 if sl_candle:
                     sl_px = l[i - 1] if side > 0 else h[i - 1]
-                    if abs(px - sl_px) <= 0:
-                        side = 0
+                    if (side > 0 and sl_px >= px) or (side < 0 and sl_px <= px):
+                        side = 0        # SL on the wrong side of entry (gap): skip the trade
                     else:
                         tp_px = px + side * rr * abs(px - sl_px)
                 else:
@@ -757,12 +763,17 @@ def backtest(df, s):
                 qty = eq * size / ent
                 eq -= fee * qty * ent
         if pos:
+            first, sl_ok, tp_ok = ei == i, True, True
+            if first:    # entry candle: only count a stop/target the candle's OHLC path can reach AFTER the entry
+                bull = c[i] >= o[i]
+                low_after, high_after = (not bull) or ent <= o[i], bull or ent >= o[i]
+                sl_ok, tp_ok = (low_after, high_after) if pos > 0 else (high_after, low_after)
             if pos > 0:
-                if sl_px is not None and l[i] <= sl_px: close(i, min(sl_px, o[i]), "sl")
-                elif tp_px is not None and h[i] >= tp_px: close(i, max(tp_px, o[i]), "tp")
+                if sl_ok and sl_px is not None and l[i] <= sl_px: close(i, sl_px if first else min(sl_px, o[i]), "sl")
+                elif tp_ok and tp_px is not None and h[i] >= tp_px: close(i, tp_px if first else max(tp_px, o[i]), "tp")
             else:
-                if sl_px is not None and h[i] >= sl_px: close(i, max(sl_px, o[i]), "sl")
-                elif tp_px is not None and l[i] <= tp_px: close(i, min(tp_px, o[i]), "tp")
+                if sl_ok and sl_px is not None and h[i] >= sl_px: close(i, sl_px if first else max(sl_px, o[i]), "sl")
+                elif tp_ok and tp_px is not None and l[i] <= tp_px: close(i, tp_px if first else min(tp_px, o[i]), "tp")
         equity[i] = eq + (pos * qty * (c[i] - ent) if pos else 0)
     if pos:
         close(n - 1, c[n - 1], "end")
