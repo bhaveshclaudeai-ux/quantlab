@@ -293,6 +293,7 @@ CATALOG = {
     "Momentum": {"rsi": 1, "macd": 0, "macd_sig": 0, "stoch": 1, "cci": 1, "roc": 1},
     "Volatility": {"atr": 1, "bb_up": 1, "bb_lo": 1, "body_pct": 0, "range_pct": 0},
     "Volume": {"vol_sma": 1},
+    "VWAP slope": {"vwap_slope": 1, "vwap_h_slope": 1, "vwap_l_slope": 1},
     "VWAP bands": {"vwap_up1": 0, "vwap_lo1": 0, "vwap_up2": 0, "vwap_lo2": 0, "vwap_up3": 0, "vwap_lo3": 0},
     "Opening range": {"or_high": 3, "or_low": 3},
     "Volume profile": {"vp_poc": 1, "vp_vah": 1, "vp_val": 1},
@@ -390,6 +391,11 @@ def ind(df, k, p, q=None):
         s = (tp * v).groupby(day).cumsum() / v.groupby(day).cumsum()
     elif k in ("vwap_h", "vwap_l"):  # daily anchored VWAP of the HIGHS / of the LOWS
         s = ((h if k == "vwap_h" else l) * v).groupby(_dk(df)).cumsum() / v.groupby(_dk(df)).cumsum().replace(0, np.nan)
+    elif k in ("vwap_slope", "vwap_h_slope", "vwap_l_slope"):  # slope of the daily VWAP: % change over the last p candles of the same day (>0 rising, <0 falling)
+        dkx = _dk(df)
+        px = (h + l + c) / 3 if k == "vwap_slope" else (h if k == "vwap_h_slope" else l)
+        vw = (px * v).groupby(dkx).cumsum() / v.groupby(dkx).cumsum().replace(0, np.nan)
+        s = (vw / vw.groupby(dkx).shift(p) - 1) * 100
     elif k.startswith(("vwap_up", "vwap_lo")):  # daily VWAP +/- n volume-weighted standard deviations
         dkx, tp = _dk(df), (h + l + c) / 3
         cv = v.groupby(dkx).cumsum().replace(0, np.nan)
@@ -482,7 +488,8 @@ def group(df, g, cache):
     return np.logical_and.reduce(sig) if g.get("logic", "AND") == "AND" else np.logical_or.reduce(sig)
 
 PANE = {"rsi": "RSI", "stoch": "Stochastic", "cci": "CCI", "roc": "ROC", "macd": "MACD", "macd_sig": "MACD", "adx": "ADX",
-        "plus_di": "ADX", "minus_di": "ADX", "atr": "ATR", "body_pct": "Candle %", "range_pct": "Candle %"}
+        "plus_di": "ADX", "minus_di": "ADX", "atr": "ATR", "body_pct": "Candle %", "range_pct": "Candle %",
+        "vwap_slope": "VWAP slope %", "vwap_h_slope": "VWAP slope %", "vwap_l_slope": "VWAP slope %"}
 NOPLOT = {"close", "open", "high", "low", "volume", "num", "hour", "dow", "vol_sma"} | set(PATTERNS)
 
 def overlays(df, items, limit=12):
@@ -863,7 +870,18 @@ def metrics(df, equity, trades, tf, cap0):
     sqn = float(rets.mean() / rets.std() * math.sqrt(len(rets))) if len(rets) > 1 and rets.std() > 0 else 0.0
     corr = float(np.corrcoef(np.arange(len(equity)), equity)[0, 1]) if len(equity) > 2 and equity.std() > 0 else 0.0
     cl = df["close"].to_numpy()
-    return dict(sqn=round(sqn, 2), stab=round(corr * abs(corr), 3), exp=round(float(rets.mean() * 100), 3) if trades else 0.0,
+    slope = slr2 = 0.0                       # equity slope: trend growth per month from a straight-line fit of log(equity) over time, and how straight that line is (R2)
+    try:
+        td = (df["t"].to_numpy(dtype=float)[:len(equity)] - float(df["t"].iloc[0])) / 86400
+        okk = equity > 0
+        if len(td) == len(equity) and okk.sum() > 3 and td[okk].std() > 0:
+            ly = np.log(equity[okk] / cap0)
+            b = float(np.polyfit(td[okk], ly, 1)[0])
+            slope = (math.exp(b * 30.4375) - 1) * 100
+            slr2 = float(np.corrcoef(td[okk], ly)[0, 1] ** 2) if ly.std() > 0 else 0.0
+    except Exception:
+        pass
+    return dict(slope=round(slope, 2), slr2=round(slr2, 3), sqn=round(sqn, 2), stab=round(corr * abs(corr), 3), exp=round(float(rets.mean() * 100), 3) if trades else 0.0,
                 ret=round(float((equity[-1] / cap0 - 1) * 100), 2), bh=round(float((cl[-1] / cl[0] - 1) * 100), 2),
                 dd=round(dd, 2), win=round(len(w) / len(trades) * 100, 1) if trades else 0.0,
                 pf=round(min(pf, 999.0), 2), sharpe=round(sharpe, 2), trades=len(trades),
@@ -1013,7 +1031,7 @@ def _fmt(p, v):
 
 def _score(m, metric):
     return {"return": m["ret"], "sharpe": m["sharpe"], "pf": m["pf"], "win": m["win"], "exp": m["exp"], "sqn": m["sqn"],
-            "stab": m["stab"]}.get(metric, m["ret"] / max(abs(m["dd"]), 1))
+            "stab": m["stab"], "slope": m["slope"]}.get(metric, m["ret"] / max(abs(m["dd"]), 1))
 
 def _apply(base, params, vals):
     s = copy.deepcopy(base)
@@ -1241,7 +1259,8 @@ def api_mc(q: MCReq):
 
 # ---------------- chat -> strategy ----------------
 DEFAULT_P = {"ema": 20, "sma": 20, "rsi": 14, "atr": 14, "adx": 14, "plus_di": 14, "minus_di": 14, "stoch": 14, "cci": 20,
-             "roc": 10, "supertrend": 10, "bb_up": 20, "bb_lo": 20, "hh": 20, "ll": 20, "vol_sma": 20}
+             "roc": 10, "supertrend": 10, "bb_up": 20, "bb_lo": 20, "hh": 20, "ll": 20, "vol_sma": 20,
+             "vwap_slope": 5, "vwap_h_slope": 5, "vwap_l_slope": 5}
 ALIAS = [("previous day high", "pd_high"), ("previous day low", "pd_low"), ("previous day close", "pd_close"),
          ("prev day high", "pd_high"), ("prev day low", "pd_low"), ("prev day close", "pd_close"),
          ("yesterday high", "pd_high"), ("yesterday low", "pd_low"), ("yesterday close", "pd_close"),
@@ -1268,6 +1287,8 @@ for _n in (1, 2, 3):
         ALIAS.append((_a, _k))
 ALIAS += [("vwap upper band", "vwap_up1"), ("vwap lower band", "vwap_lo1"), ("upper vwap band", "vwap_up1"), ("lower vwap band", "vwap_lo1")]
 ALIAS += [("vwap high", "vwap_h"), ("vwap low", "vwap_l"), ("vwap of high", "vwap_h"), ("vwap of low", "vwap_l"), ("vwap of highs", "vwap_h"), ("vwap of lows", "vwap_l")]
+ALIAS += [("vwap high slope", "vwap_h_slope"), ("vwap low slope", "vwap_l_slope"), ("slope of vwap high", "vwap_h_slope"), ("slope of vwap low", "vwap_l_slope"),
+          ("vwap slope", "vwap_slope"), ("slope of vwap", "vwap_slope")]
 ALIASD = dict(ALIAS)
 PHR = {"bullish engulfing": "bull_engulf", "bearish engulfing": "bear_engulf", "hammer": "hammer",
        "shooting star": "shooting_star", "doji": "doji", "inside bar": "inside_bar", "bullish candle": "bull_candle",
