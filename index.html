@@ -147,7 +147,7 @@ const mk=(el,x={})=>LightweightCharts.createChart(el,{autoSize:true,layout:{back
 let pc,ec,cs,eqs;
 function show(d){histAdd(d.metrics);const m=d.metrics,f=(v,s='')=>`<span class="${v>=0?'pos':'neg'}">${v}${s}</span>`;
  $('cards').innerHTML=[['Net return',f(m.ret,'%')],['Buy & hold',f(m.bh,'%')],['Max drawdown',f(m.dd,'%')],['Win rate',m.win+'%'],['Profit factor',m.pf],['Sharpe',m.sharpe],['Equity slope',f(m.slope??0,'%/mo'),`trend growth per month · straightness R² ${m.slr2??0}`],['Trades',m.trades,`${m.nw} wins / ${m.trades-m.nw} losses`],['Avg R:R',m.rr,`avg win ${m.aw}% · avg loss ${m.al}%`],['Max win streak',m.mws??'–',`${m.mws??0} wins in a row · P&L +${m.mws_pnl??0}`],['Max loss streak',m.mls??'–',`${m.mls??0} losses in a row · P&L ${m.mls_pnl??0}`],['Avg trade',f(m.avg,'%')],['Net P&L',f(+(m.final-(+S.capital||10000)).toFixed(2),'')],['Final equity',m.final]].map(([a,b,c])=>`<div class=card><small>${a}</small><b>${b}</b>${c?`<small>${c}</small>`:''}</div>`).join('');
- cs.setData(d.candles);LASTD=d;drawEq();drawStk(d.streaks);drawKA(d);drawGC(d);drawPF();drawPerf();LASTC=d.candles;drawOv(d.overlays||[]);ctbRender();
+ cs.setData(d.candles);LASTD=d;drawEq();drawStk(d.streaks);drawKA(d);setTimeout(()=>drawGC(d),60);drawPF();drawPerf();LASTC=d.candles;drawOv(d.overlays||[]);ctbRender();
  const mk2=[];d.trades.forEach(t=>{const L=t.side==='long';mk2.push({time:t.t0,position:L?'belowBar':'aboveBar',color:'#3b82f6',shape:L?'arrowUp':'arrowDown'},{time:t.t1,position:L?'aboveBar':'belowBar',color:t.pnl>0?'#22c55e':'#ef4444',shape:'circle'})});
  cs.setMarkers(mk2.sort((a,b)=>a.time-b.time));const fit=()=>{pc.timeScale().fitContent();ec.timeScale().fitContent()};fit();setTimeout(fit,80);
  $('T').innerHTML=`<table><tr><th>#</th><th>Side</th><th>Entry time</th><th>Entry</th><th>Exit</th><th>PnL</th><th>%</th><th>Exit by</th></tr>`+d.trades.map((t,i)=>[i+1,t,t]).reverse().map(([i,t])=>`<tr><td>${i}</td><td>${t.side}</td><td>${new Date(t.t0*1000).toLocaleString()}</td><td>${t.entry.toFixed(4)}</td><td>${t.exit.toFixed(4)}</td><td class="${t.pnl>=0?'pos':'neg'}">${t.pnl.toFixed(2)}</td><td>${t.pct.toFixed(2)}</td><td>${t.why}</td></tr>`).join('')+`</table>`}
@@ -340,8 +340,8 @@ function drawKA(d){const el=$('ka'),T=[...(d.trades||[])].sort((a,b)=>a.t0-b.t0)
 const rets=C=>C.slice(1).map((c,i)=>[c.time,Math.log(c.close/C[i].close)]);
 function garch(r){const n=r.length,m=r.reduce((a,b)=>a+b,0)/n,e=r.map(v=>v-m),V=e.reduce((a,b)=>a+b*b,0)/n;let best={ll:-Infinity};
  const fit=(a,b)=>{if(a<0||b<0||a+b>=.999)return;const w=(1-a-b)*V;let h=V,ll=0;for(const v of e){ll-=Math.log(h)+v*v/h;h=w+a*v*v+b*h}if(ll>best.ll)best={ll,a,b,next:h}};
- for(let a=.01;a<=.3;a+=.01)for(let b=.5;b<=.99;b+=.01)fit(a,b);
- const {a,b}=best;for(let i=-9;i<=9;i++)for(let j=-9;j<=9;j++)fit(a+i*.001,b+j*.001);
+ for(const a of [.02,.05,.08,.12,.18,.25])for(const b of [.5,.65,.75,.82,.88,.92,.95,.97])fit(a,b);          // coarse search
+ for(const st of [.02,.01,.004]){const {a,b}=best;for(let i=-2;i<=2;i++)for(let j=-2;j<=2;j++)fit(a+i*st,b+j*st)}   // then zoom in on the best spot
  return {...best,V}}
 function drawGC(d){const el=$('gc'),r=rets(d.candles||[]).map(x=>x[1]);if(r.length<200){el.innerHTML='<p class=sub>GARCH ke liye kam se kam 200 candles chahiye.</p>';return}
  const g=garch(r.slice(-5000)),now=Math.sqrt(g.next)*100,lr=Math.sqrt(g.V)*100,x=now/lr;

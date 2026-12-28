@@ -1,4 +1,5 @@
 import copy, itertools, json, math, os, re, time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import numpy as np, pandas as pd, requests
 from fastapi import FastAPI, HTTPException
@@ -16,12 +17,15 @@ GROUPS = ("arm_long", "entry_long", "exit_long", "arm_short", "entry_short", "ex
 CACHE = {}
 
 # ---------------- data ----------------
+_OK_BASE = [None]                      # the host that answered last time is tried first
+
 def _get(path, params):
     err = None
-    for b in BASES:
+    for b in ([_OK_BASE[0]] if _OK_BASE[0] else []) + [x for x in BASES if x != _OK_BASE[0]]:
         try:
             r = requests.get(b + path, params=params, timeout=20)
             if r.status_code == 200:
+                _OK_BASE[0] = b
                 return r.json()
             err = r.text[:200]
         except requests.RequestException as e:
@@ -56,17 +60,35 @@ def load(sym, tf, n):
     if c and time.time() - c[0] < 300 and len(c[1]) >= n:
         return c[1].tail(n).reset_index(drop=True)
     rows, end = [], None
-    while len(rows) < n:
-        p = {"symbol": sym, "interval": tf, "limit": min(1000, n + 1 - len(rows))}
-        if end:
-            p["endTime"] = end
-        d = _get("/api/v3/klines", p)
-        if not d:
-            break
-        rows = d + rows
-        end = d[0][0] - 1
-        if len(d) < p["limit"]:
-            break
+    need = n                               # rows to fetch, as the one-by-one walk below always did (the still-forming candle is dropped afterwards)
+    done = False
+    if need > 1500 and tf in TF:           # long history: fetch the 1000-candle pages side by side (about 5x faster than one by one)
+        tfms = TF[tf] * 60000
+        last = _get("/api/v3/klines", {"symbol": sym, "interval": tf, "limit": 1})
+        if last:
+            s0 = last[0][0] - 999 * tfms
+
+            def page(k):
+                s = s0 - k * 1000 * tfms
+                return _get("/api/v3/klines", {"symbol": sym, "interval": tf, "startTime": s, "endTime": s + 1000 * tfms - 1, "limit": 1000})
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                got = list(ex.map(page, range(-(-need // 1000))))
+            byt = {r[0]: r for d in got for r in d}
+            rows = [byt[k] for k in sorted(byt)][-need:]
+            done = len(rows) >= need or any(len(d) == 0 for d in got)    # an empty page = the history has been used up
+    if not done:                   # short history or gaps in it: the exact one-by-one walk back
+        rows, end = [], None
+        while len(rows) < n:
+            p = {"symbol": sym, "interval": tf, "limit": min(1000, n + 1 - len(rows))}
+            if end:
+                p["endTime"] = end
+            d = _get("/api/v3/klines", p)
+            if not d:
+                break
+            rows = d + rows
+            end = d[0][0] - 1
+            if len(d) < p["limit"]:
+                break
     if len(rows) < 100:
         raise HTTPException(400, "Not enough data for this symbol/interval")
     df = pd.DataFrame(rows).iloc[:-1, :6]  # drop still-forming candle
