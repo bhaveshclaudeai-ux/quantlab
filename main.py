@@ -564,6 +564,8 @@ def backtest_pro(df, s):
     lev = float(s.get("leverage") or 1)
     size = float(s.get("size_pct") or 100) / 100 * lev
     rr, sl_candle, entry_break = float(s.get("rr") or 1), s.get("sl_mode") == "candle", s.get("entry_mode") == "break"
+    sl_atr_m = float(s.get("sl_atr") or 1.5) if s.get("sl_mode") == "atr" else 0.0      # ATR stop: distance = sl_atr x ATR of the signal candle
+    atr_sl = ind(df, "atr", int(s.get("atr_p") or 14), None) if sl_atr_m else None
     stop_tp, max_td, max_sl = bool(s.get("stop_after_tp")), int(s.get("max_trades_day") or 0), int(s.get("max_sl_day") or 0)
     hedge, no_wk, cancel_opp = bool(s.get("hedge")), bool(s.get("no_weekend")), bool(s.get("arm_cancel"))
     slip = float(s.get("slip_pct") or 0) / 100
@@ -648,6 +650,11 @@ def backtest_pro(df, s):
 
     def enter(sd, px, slp, i, day, lvl_sl=False):
         nonlocal eq
+        if atr_sl is not None:
+            a_ = atr_sl[i - 1]
+            if not (a_ == a_) or a_ <= 0:
+                return
+            slp, lvl_sl = px - sd * sl_atr_m * a_, True
         if sl_candle or lvl_sl:
             risk = abs(px - slp)
             if risk <= 0 or (sd > 0 and slp >= px) or (sd < 0 and slp <= px):
@@ -758,7 +765,7 @@ PRO_KEYS = ("hedge", "arm_cancel", "no_weekend", "max_sl_day", "exit_time", "sl_
             "cooldown", "ptp_r", "risk_pct", "hours_from", "hours_to", "days_allowed", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day")
 
 def backtest(df, s):
-    if (s.get("arm_long") or {}).get("rules") or (s.get("arm_short") or {}).get("rules") or any(s.get(k) is not None and s.get(k) is not False and s.get(k) != "" for k in PRO_KEYS):
+    if s.get("sl_mode") == "atr" or (s.get("arm_long") or {}).get("rules") or (s.get("arm_short") or {}).get("rules") or any(s.get(k) is not None and s.get(k) is not False and s.get(k) != "" for k in PRO_KEYS):
         return backtest_pro(df, s)
     cache = {}
     sig = {g: group(df, s.get(g) or {}, cache) for g in GROUPS}
@@ -1371,7 +1378,7 @@ def clean_strategy(st, cur):
             out[g] = {"logic": "OR" if gg.get("logic") == "OR" else "AND", "rules": rules}
     if st.get("direction") in ("long", "short", "both"):
         out["direction"] = st["direction"]
-    if st.get("sl_mode") in ("pct", "candle"): out["sl_mode"] = st["sl_mode"]
+    if st.get("sl_mode") in ("pct", "candle", "atr"): out["sl_mode"] = st["sl_mode"]
     if st.get("entry_mode") in ("next_open", "break"): out["entry_mode"] = st["entry_mode"]
     if "rr" in st: out["rr"] = max(0.1, min(float(st["rr"]), 20.0))
     if "stop_after_tp" in st: out["stop_after_tp"] = bool(st["stop_after_tp"])
@@ -1379,7 +1386,7 @@ def clean_strategy(st, cur):
         if k in st: out[k] = bool(st[k])
     for k in ("entry_level_long", "sl_level_long", "entry_level_short", "sl_level_short"):
         if st.get(k): out[k] = _co(st[k])
-    for k, hi in (("slip_pct", 5), ("be_r", 50), ("be_off", 50), ("trail_r", 50), ("trail_atr", 50), ("trail_act_r", 50), ("max_bars", 100000), ("cooldown", 10000),
+    for k, hi in (("slip_pct", 5), ("be_r", 50), ("be_off", 50), ("trail_r", 50), ("trail_atr", 50), ("sl_atr", 50), ("atr_p", 500), ("trail_act_r", 50), ("max_bars", 100000), ("cooldown", 10000),
                   ("ptp_r", 50), ("ptp_pct", 100), ("risk_pct", 100), ("max_daily_loss_pct", 100), ("daily_profit_pct", 1000), ("max_consec_losses_day", 100),
                   ("hours_from", 24), ("hours_to", 24)):
         if k in st:
@@ -1447,7 +1454,7 @@ def basic_parse(msg, cur):
         for g in GROUPS:
             st[g] = {"logic": "AND", "rules": []}
         for k in ("sl_mode", "entry_mode", "rr", "stop_after_tp", "max_trades_day", "hedge", "no_weekend", "arm_cancel", "max_sl_day", "entry_level_long", "entry_level_short", "sl_level_long", "sl_level_short",
-                  "slip_pct", "be_r", "trail_r", "trail_atr", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day", "exit_time", "tz"):
+                  "slip_pct", "be_r", "trail_r", "trail_atr", "sl_atr", "atr_p", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day", "exit_time", "tz"):
             st.pop(k, None)
         changed = True
     ctx = {"or": (30, 0.0), "vp": 1}
@@ -1601,12 +1608,19 @@ def basic_parse(msg, cur):
         st["max_trades_day"] = int(mt.group(1)); notes.append(f"Max trades per day: {mt.group(1)}"); changed = True
         t = t.replace(mt.group(0), " ")
     num = lambda p: (lambda m: float(m.group(1)) if m else None)(re.search(p, t))
+    ma = re.search(r"(?:\bsl\b|stop ?loss)\s*(?:of|at|is|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:x\s*)?atr\b|\batr\s+(?:sl|stop(?:\s*loss)?)\D{0,6}?(\d+(?:\.\d+)?)|(?:\bsl\b|stop ?loss)\s+(?:of\s+|at\s+|is\s+)?atr\D{0,8}?(\d+(?:\.\d+)?)", t)
+    if ma:
+        st["sl_mode"], st["sl_atr"] = "atr", float(next(g for g in ma.groups() if g))
+        t = t.replace(ma.group(0), " ")
+        mp = re.search(r"atr\s*(?:period|length)\D{0,3}(\d+)|(\d+)\s*(?:period\s*)?atr\s*period", t)
+        if mp: st["atr_p"] = int(mp.group(1) or mp.group(2))
+        notes.append(f"Stop-loss: {st['sl_atr']:g} x ATR({int(st.get('atr_p') or 14)}) from the entry price, take-profit = rr x risk"); changed = True
     for key, off, pat, nm in (("sl_pct", r"(?:no|without|remove|disable)\s+(?:the\s+)?(?:sl|stop ?loss)", r"(?:\bsl\b|stop ?loss)\D{0,15}?(\d+(?:\.\d+)?)", "SL"),
                               ("tp_pct", r"(?:no|without|remove|disable)\s+(?:the\s+)?(?:tp|take ?profit|target)", r"(?:\btp\b|take ?profit|target)\D{0,15}?(\d+(?:\.\d+)?)", "TP")):
         if re.search(off, t): st[key] = 0; notes.append(f"{nm}: off"); changed = True
         elif num(pat) is not None: st[key] = num(pat); notes.append(f"{nm}: {st[key]:g}%"); changed = True
     rr = re.search(r"\b(?:rr|risk[ -]?reward)\D{0,6}(\d+(?:\.\d+)?)(?:\s*[:/]\s*(\d+(?:\.\d+)?))?", t)
-    if rr and (st.get("sl_mode") == "candle" or any(k in st for k in ("sl_level_long", "sl_level_short"))):
+    if rr and (st.get("sl_mode") in ("candle", "atr") or any(k in st for k in ("sl_level_long", "sl_level_short"))):
         st["rr"] = float(rr.group(2)) / float(rr.group(1)) if rr.group(2) else float(rr.group(1))
         notes.append(f"Risk-reward: 1:{st['rr']:g}"); changed = True
     elif rr and st["sl_pct"]:
@@ -1647,7 +1661,7 @@ def _ai_sys():
             '{"reply": short friendly explanation in the user\'s language (Hinglish is fine), "symbol": Binance pair like BTCUSDT or null, '
             '"interval": one of 1m,3m,5m,15m,30m,1h,2h,4h,1d or null, "strategy": the FULL updated strategy}. '
             'Strategy keys: direction (long|short|both); entry_long, exit_long, entry_short, exit_short, each {"logic":"AND"|"OR","rules":[{"l":operand,"op":op,"r":operand}]}; '
-            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional sl_mode (pct or candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, arm_cancel (true: when the arm rules of one side become true, the pending setup of the other side is cancelled), no_weekend, max_sl_day, slip_pct (slippage %), be_r (move stop to break-even after this many R), trail_r / trail_atr (trailing stop in R or in ATR multiples), max_bars (time stop), cooldown (bars to wait after a trade), ptp_r + ptp_pct (partial take-profit at R, % of position), risk_pct (risk % of equity per trade), hours_from + hours_to (UTC entry window), days_allowed (string of weekday digits, 0=Monday), max_daily_loss_pct, daily_profit_pct, max_consec_losses_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). sl_level_long / sl_level_short also work WITHOUT an entry level: the entry rules then trigger the trade (entry at the next open) with the stop at that level and take-profit = rr x risk (for example an opening-range breakout with the stop at or_low). tz (IANA name such as "America/Chicago" or "America/New_York") makes opening-range operands use LOCAL clock time with daylight saving, and exit_time ("HH:MM" in that tz) closes any open position at that time and blocks new entries from then on. Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
+            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional sl_mode (pct, atr or candle; with "atr" the stop is sl_atr x ATR(atr_p, default 14) from the entry price and take-profit = rr x risk; candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, arm_cancel (true: when the arm rules of one side become true, the pending setup of the other side is cancelled), no_weekend, max_sl_day, slip_pct (slippage %), be_r (move stop to break-even after this many R), trail_r / trail_atr (trailing stop in R or in ATR multiples), max_bars (time stop), cooldown (bars to wait after a trade), ptp_r + ptp_pct (partial take-profit at R, % of position), risk_pct (risk % of equity per trade), hours_from + hours_to (UTC entry window), days_allowed (string of weekday digits, 0=Monday), max_daily_loss_pct, daily_profit_pct, max_consec_losses_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). sl_level_long / sl_level_short also work WITHOUT an entry level: the entry rules then trigger the trade (entry at the next open) with the stop at that level and take-profit = rr x risk (for example an opening-range breakout with the stop at or_low). tz (IANA name such as "America/Chicago" or "America/New_York") makes opening-range operands use LOCAL clock time with daylight saving, and exit_time ("HH:MM" in that tz) closes any open position at that time and blocks new entries from then on. Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
             'op is one of ">", "<", "x_up" (crosses above), "x_dn" (crosses below). Available kinds - ' + cat + ". "
             'Candle patterns (bull_candle, bear_candle, bull_engulf, bear_engulf, hammer, shooting_star, doji, inside_bar) are 1/0 series: use {"l":{"k":"hammer"},"op":">","r":{"k":"num","v":0.5}}. '
             "hour is the UTC hour 0-23 (hours 8 to 19 means hour > 7.5 AND hour < 19.5); dow 0=Monday. pd_* are previous UTC day values, prev_* the previous candle; "
