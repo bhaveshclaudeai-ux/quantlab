@@ -194,6 +194,16 @@ def _dk(df):
     """Trading-day index: UTC day for crypto, CME session day for futures."""
     return df["dk"] if "dk" in df else df["t"] // 86400
 
+def _vk(df):
+    """Key that restarts the VWAP: the trading day (default), the trading week (Monday start) or the calendar month (strategy option vwap_anchor)."""
+    dk, a = _dk(df), df.attrs.get("vwap_anchor")
+    if a == "week":
+        return (dk + 3) // 7
+    if a == "month":
+        d = pd.to_datetime(dk.to_numpy(dtype="int64") * 86400, unit="s")
+        return pd.Series(d.year * 12 + d.month, index=df.index)
+    return dk
+
 # ---------------- CSV import (any market, any history) ----------------
 CSVS = {}
 CSV_CAP = 60000
@@ -407,19 +417,19 @@ def ind(df, k, p, q=None):
         s = m.ewm(span=9, adjust=False).mean()
     elif k == "hh": s = h.rolling(p).max().shift(1)   # highest high of previous p bars
     elif k == "ll": s = l.rolling(p).min().shift(1)
-    elif k == "vwap":  # resets every UTC day
-        day = _dk(df)
+    elif k == "vwap":  # resets every UTC day (or week / month, see vwap_anchor)
+        day = _vk(df)
         tp = (h + l + c) / 3
         s = (tp * v).groupby(day).cumsum() / v.groupby(day).cumsum()
     elif k in ("vwap_h", "vwap_l"):  # daily anchored VWAP of the HIGHS / of the LOWS
-        s = ((h if k == "vwap_h" else l) * v).groupby(_dk(df)).cumsum() / v.groupby(_dk(df)).cumsum().replace(0, np.nan)
+        s = ((h if k == "vwap_h" else l) * v).groupby(_vk(df)).cumsum() / v.groupby(_vk(df)).cumsum().replace(0, np.nan)
     elif k in ("vwap_slope", "vwap_h_slope", "vwap_l_slope"):  # slope of the daily VWAP: % change over the last p candles of the same day (>0 rising, <0 falling)
-        dkx = _dk(df)
+        dkx = _vk(df)
         px = (h + l + c) / 3 if k == "vwap_slope" else (h if k == "vwap_h_slope" else l)
         vw = (px * v).groupby(dkx).cumsum() / v.groupby(dkx).cumsum().replace(0, np.nan)
         s = (vw / vw.groupby(dkx).shift(p) - 1) * 100
     elif k.startswith(("vwap_up", "vwap_lo")):  # daily VWAP +/- n volume-weighted standard deviations
-        dkx, tp = _dk(df), (h + l + c) / 3
+        dkx, tp = _vk(df), (h + l + c) / 3
         cv = v.groupby(dkx).cumsum().replace(0, np.nan)
         vw = (tp * v).groupby(dkx).cumsum() / cv
         sd = np.sqrt(((tp * tp * v).groupby(dkx).cumsum() / cv - vw * vw).clip(lower=0))
@@ -551,6 +561,7 @@ def backtest_pro(df, s):
     sig = {g: group(df, s.get(g) or {}, cache) for g in GROUPS}
     o, h, l, c, t = (df[k].to_numpy() for k in ("open", "high", "low", "close", "t"))
     dkv, n = _dk(df).to_numpy(), len(df)
+    akey = _vk(df).to_numpy()            # the VWAP restarts when this changes (a day by default)
     hour_a, dow_a = (t % 86400) // 3600, ((t // 86400) + 3) % 7
     after_x = None                        # time exit: from this local clock time on, positions are closed and no new entry is taken
     if s.get("exit_time"):
@@ -680,9 +691,10 @@ def backtest_pro(df, s):
         day = int(dkv[i])
         if i == start or day != dkv[i - 1]:                     # new trading day
             cnt["sl"], cnt["tp"], cnt["consec"], day_eq = 0, False, 0, eq
-            for sd in (1, -1):
-                if arm[sd] is not None:
-                    state[sd] = 0
+            if i == start or akey[i] != akey[i - 1]:            # armed setups are cancelled only when the VWAP restarts (daily / weekly / monthly)
+                for sd in (1, -1):
+                    if arm[sd] is not None:
+                        state[sd] = 0
         for sd in (1, -1):                                      # exit rules (at the open)
             if P[sd] and xsig[sd] is not None and xsig[sd][i - 1]:
                 close(sd, i, o[i], "signal")
@@ -768,6 +780,9 @@ PRO_KEYS = ("hedge", "arm_cancel", "no_weekend", "max_sl_day", "exit_time", "sl_
             "cooldown", "ptp_r", "risk_pct", "hours_from", "hours_to", "days_allowed", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day")
 
 def backtest(df, s):
+    if s.get("vwap_anchor") in ("week", "month") and df.attrs.get("vwap_anchor") != s["vwap_anchor"]:
+        df = df.copy()
+        df.attrs["vwap_anchor"] = s["vwap_anchor"]
     if s.get("sl_mode") == "atr" or (s.get("arm_long") or {}).get("rules") or (s.get("arm_short") or {}).get("rules") or any(s.get(k) is not None and s.get(k) is not False and s.get(k) != "" for k in PRO_KEYS):
         return backtest_pro(df, s)
     cache = {}
@@ -954,6 +969,14 @@ def _dates(q):
     return a, b
 
 def prep(q):
+    df = _prep_raw(q)
+    a = (q.strategy or {}).get("vwap_anchor") if isinstance(q.strategy, dict) else None
+    if a in ("week", "month"):
+        df = df.copy()
+        df.attrs["vwap_anchor"] = a
+    return df
+
+def _prep_raw(q):
     q.interval = {"60m": "1h", "240m": "4h", "1440m": "1d", "h": "1h", "hour": "1h", "d": "1d", "day": "1d", "daily": "1d"}.get(
         q.interval.strip().lower(), q.interval.strip().lower())
     raw = re.sub(r"[^A-Z0-9]", "", q.symbol.upper())
@@ -1385,6 +1408,7 @@ def clean_strategy(st, cur):
     if st.get("direction") in ("long", "short", "both"):
         out["direction"] = st["direction"]
     if st.get("sl_mode") in ("pct", "candle", "atr"): out["sl_mode"] = st["sl_mode"]
+    if st.get("vwap_anchor") in ("week", "month"): out["vwap_anchor"] = st["vwap_anchor"]
     if st.get("entry_mode") in ("next_open", "break"): out["entry_mode"] = st["entry_mode"]
     if "rr" in st: out["rr"] = max(0.1, min(float(st["rr"]), 20.0))
     if "stop_after_tp" in st: out["stop_after_tp"] = bool(st["stop_after_tp"])
@@ -1460,7 +1484,7 @@ def basic_parse(msg, cur):
         for g in GROUPS:
             st[g] = {"logic": "AND", "rules": []}
         for k in ("sl_mode", "entry_mode", "rr", "stop_after_tp", "max_trades_day", "hedge", "no_weekend", "arm_cancel", "max_sl_day", "entry_level_long", "entry_level_short", "sl_level_long", "sl_level_short",
-                  "slip_pct", "be_r", "trail_r", "trail_atr", "sl_atr", "atr_p", "max_sl_pct", "min_sl_pct", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day", "exit_time", "tz"):
+                  "slip_pct", "be_r", "trail_r", "trail_atr", "sl_atr", "atr_p", "max_sl_pct", "min_sl_pct", "vwap_anchor", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day", "exit_time", "tz"):
             st.pop(k, None)
         changed = True
     ctx = {"or": (30, 0.0), "vp": 1}
@@ -1479,6 +1503,13 @@ def basic_parse(msg, cur):
                 st["tz"] = TZW[zn]; changed = True
         ctx["or"] = (int(md.group(1)) if md else 30, round(hr % 24, 2))
         notes.append(f"Opening range: {ctx['or'][0]} min from {int(ctx['or'][1])}:{round(ctx['or'][1] % 1 * 60):02d} {st['tz'] + ' time' if zn in TZW else 'UTC'} (use timeframe ≤ range length)")
+    mv = re.search(r"\b(weekly|week|monthly|month)\s+(?:anchored\s+)?vwap|\bvwap\s+(?:is\s+)?(weekly|monthly)\b|\banchored\s+(weekly|monthly)\s+vwap", t)
+    if mv:
+        st["vwap_anchor"] = "month" if (next(g for g in mv.groups() if g)).startswith("month") else "week"
+        notes.append(f"VWAP restarts every {st['vwap_anchor']} (instead of every day)"); changed = True
+    elif re.search(r"\b(daily|session|day)\s+vwap", t):
+        st.pop("vwap_anchor", None)
+    t = re.sub(r"\bvwap\s+(?:weekly|monthly)\b", "vwap", re.sub(r"(?:\b(?:weekly|monthly|week|month|session|daily|day|anchored)\s+)+(?=vwap)", "", t))   # the adjective only picks the restart period
     mx = re.search(r"(?:exit|close|square off)(?:\s+(?:all|the))?(?:\s+(?:trades?|positions?))?\s+(?:at|by|before)\s+(\d{1,2}):(\d\d)\s*(utc|ist|ct|cst|cdt|central|chicago|et|est|edt|eastern|new york)?\b", t)
     if mx:
         zx = mx.group(3)
@@ -1674,7 +1705,7 @@ def _ai_sys():
             '{"reply": short friendly explanation in the user\'s language (Hinglish is fine), "symbol": Binance pair like BTCUSDT or null, '
             '"interval": one of 1m,3m,5m,15m,30m,1h,2h,4h,1d or null, "strategy": the FULL updated strategy}. '
             'Strategy keys: direction (long|short|both); entry_long, exit_long, entry_short, exit_short, each {"logic":"AND"|"OR","rules":[{"l":operand,"op":op,"r":operand}]}; '
-            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional max_sl_pct / min_sl_pct (skip a trade whose stop distance is wider / tighter than that percent of the entry price; 0 = off); optional sl_mode (pct, atr or candle; with "atr" the stop is sl_atr x ATR(atr_p, default 14) from the entry price and take-profit = rr x risk; candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, arm_cancel (true: when the arm rules of one side become true, the pending setup of the other side is cancelled), no_weekend, max_sl_day, slip_pct (slippage %), be_r (move stop to break-even after this many R), trail_r / trail_atr (trailing stop in R or in ATR multiples), max_bars (time stop), cooldown (bars to wait after a trade), ptp_r + ptp_pct (partial take-profit at R, % of position), risk_pct (risk % of equity per trade), hours_from + hours_to (UTC entry window), days_allowed (string of weekday digits, 0=Monday), max_daily_loss_pct, daily_profit_pct, max_consec_losses_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). sl_level_long / sl_level_short also work WITHOUT an entry level: the entry rules then trigger the trade (entry at the next open) with the stop at that level and take-profit = rr x risk (for example an opening-range breakout with the stop at or_low). tz (IANA name such as "America/Chicago" or "America/New_York") makes opening-range operands use LOCAL clock time with daylight saving, and exit_time ("HH:MM" in that tz) closes any open position at that time and blocks new entries from then on. Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
+            'sl_pct and tp_pct (percent, 0=off); fee_pct; size_pct; leverage; capital; optional vwap_anchor ("week" or "month": the VWAP operands restart every week (Monday) / month instead of every day; armed setups then also survive across days inside that period); optional max_sl_pct / min_sl_pct (skip a trade whose stop distance is wider / tighter than that percent of the entry price; 0 = off); optional sl_mode (pct, atr or candle; with "atr" the stop is sl_atr x ATR(atr_p, default 14) from the entry price and take-profit = rr x risk; candle: stop at the signal candle low for longs and high for shorts), rr (take-profit = rr x risk when sl_mode is candle), entry_mode (next_open or break: enter when the candle after the signal candle breaks its high for longs and low for shorts), stop_after_tp (true: no more trades that UTC day after a take-profit), max_trades_day (0=off), hedge, arm_cancel (true: when the arm rules of one side become true, the pending setup of the other side is cancelled), no_weekend, max_sl_day, slip_pct (slippage %), be_r (move stop to break-even after this many R), trail_r / trail_atr (trailing stop in R or in ATR multiples), max_bars (time stop), cooldown (bars to wait after a trade), ptp_r + ptp_pct (partial take-profit at R, % of position), risk_pct (risk % of equity per trade), hours_from + hours_to (UTC entry window), days_allowed (string of weekday digits, 0=Monday), max_daily_loss_pct, daily_profit_pct, max_consec_losses_day, and entry_level_long / sl_level_long / entry_level_short / sl_level_short (operands: after the arm rules were true that day, enter when price retests the entry level; stop at the sl level; take-profit = rr x risk). sl_level_long / sl_level_short also work WITHOUT an entry level: the entry rules then trigger the trade (entry at the next open) with the stop at that level and take-profit = rr x risk (for example an opening-range breakout with the stop at or_low). tz (IANA name such as "America/Chicago" or "America/New_York") makes opening-range operands use LOCAL clock time with daylight saving, and exit_time ("HH:MM" in that tz) closes any open position at that time and blocks new entries from then on. Operand: {"k":kind,"p":period} (p only for kinds marked (p)) or {"k":"num","v":number}. '
             'op is one of ">", "<", "x_up" (crosses above), "x_dn" (crosses below). Available kinds - ' + cat + ". "
             'Candle patterns (bull_candle, bear_candle, bull_engulf, bear_engulf, hammer, shooting_star, doji, inside_bar) are 1/0 series: use {"l":{"k":"hammer"},"op":">","r":{"k":"num","v":0.5}}. '
             "hour is the UTC hour 0-23 (hours 8 to 19 means hour > 7.5 AND hour < 19.5); dow 0=Monday. pd_* are previous UTC day values, prev_* the previous candle; "
