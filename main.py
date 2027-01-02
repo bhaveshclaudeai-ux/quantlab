@@ -587,6 +587,7 @@ def backtest_pro(df, s):
     max_bars, cool = int(s.get("max_bars") or 0), int(s.get("cooldown") or 0)
     ptp_r, ptp_frac, ptp_be = float(s.get("ptp_r") or 0), float(s.get("ptp_pct") or 50) / 100, bool(s.get("ptp_be", True))
     risk_pct = float(s.get("risk_pct") or 0) / 100
+    risk_amt = float(s.get("risk_amt") or 0)
     hf, ht = s.get("hours_from"), s.get("hours_to")
     sess = None if hf is None or ht is None or int(hf) == int(ht) else (int(hf), int(ht))
     days_ok = {int(x) for x in str(s.get("days_allowed") or "") if x.isdigit()} or None
@@ -678,7 +679,8 @@ def backtest_pro(df, s):
         if risk and ((max_slw and risk / px * 100 > max_slw) or (min_slw and risk / px * 100 < min_slw)):
             return                  # stop wider / tighter than the limits set by the user: skip the trade
         fill = px * (1 + sd * slip)
-        qty = min(eq * risk_pct / risk, eq * lev / fill) if (risk_pct and risk) else eq * size / fill
+        want = risk_amt or eq * risk_pct      # a fixed amount wins over risk %
+        qty = min(want / risk, eq * lev / fill) if (want and risk) else eq * size / fill
         P[sd] = dict(ent=fill, qty=qty, qty0=qty, sl=sl_px, tp=tp_px, ei=i, eq0=eq, risk=risk, rp=0.0, fees=fee * qty * fill,
                      be=False, tr=False, ptp=False, ext=fill)
         eq -= fee * qty * fill
@@ -777,7 +779,7 @@ def backtest_pro(df, s):
     return equity, trades, cap0
 
 PRO_KEYS = ("hedge", "arm_cancel", "no_weekend", "max_sl_day", "exit_time", "sl_level_long", "sl_level_short", "entry_level_long", "entry_level_short", "slip_pct", "be_r", "trail_r", "trail_atr", "max_bars",
-            "cooldown", "ptp_r", "risk_pct", "hours_from", "hours_to", "days_allowed", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day")
+            "cooldown", "ptp_r", "risk_pct", "risk_amt", "hours_from", "hours_to", "days_allowed", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day")
 
 def backtest(df, s):
     if s.get("vwap_anchor") in ("week", "month") and df.attrs.get("vwap_anchor") != s["vwap_anchor"]:
@@ -1417,7 +1419,7 @@ def clean_strategy(st, cur):
     for k in ("entry_level_long", "sl_level_long", "entry_level_short", "sl_level_short"):
         if st.get(k): out[k] = _co(st[k])
     for k, hi in (("slip_pct", 5), ("be_r", 50), ("be_off", 50), ("trail_r", 50), ("trail_atr", 50), ("sl_atr", 50), ("atr_p", 500), ("max_sl_pct", 100), ("min_sl_pct", 100), ("trail_act_r", 50), ("max_bars", 100000), ("cooldown", 10000),
-                  ("ptp_r", 50), ("ptp_pct", 100), ("risk_pct", 100), ("max_daily_loss_pct", 100), ("daily_profit_pct", 1000), ("max_consec_losses_day", 100),
+                  ("ptp_r", 50), ("ptp_pct", 100), ("risk_pct", 100), ("risk_amt", 1e9), ("max_daily_loss_pct", 100), ("daily_profit_pct", 1000), ("max_consec_losses_day", 100),
                   ("hours_from", 24), ("hours_to", 24)):
         if k in st:
             out[k] = max(0.0, min(float(st[k]), hi))
@@ -1484,7 +1486,7 @@ def basic_parse(msg, cur):
         for g in GROUPS:
             st[g] = {"logic": "AND", "rules": []}
         for k in ("sl_mode", "entry_mode", "rr", "stop_after_tp", "max_trades_day", "hedge", "no_weekend", "arm_cancel", "max_sl_day", "entry_level_long", "entry_level_short", "sl_level_long", "sl_level_short",
-                  "slip_pct", "be_r", "trail_r", "trail_atr", "sl_atr", "atr_p", "max_sl_pct", "min_sl_pct", "vwap_anchor", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day", "exit_time", "tz"):
+                  "slip_pct", "be_r", "trail_r", "trail_atr", "sl_atr", "atr_p", "max_sl_pct", "min_sl_pct", "vwap_anchor", "max_bars", "cooldown", "ptp_r", "ptp_pct", "risk_pct", "risk_amt", "max_daily_loss_pct", "daily_profit_pct", "max_consec_losses_day", "exit_time", "tz"):
             st.pop(k, None)
         changed = True
     ctx = {"or": (30, 0.0), "vp": 1}
